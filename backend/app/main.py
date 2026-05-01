@@ -1,0 +1,478 @@
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import uuid
+from pathlib import Path
+from typing import Any
+
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, model_validator
+
+
+BASE_DIR = Path(__file__).resolve().parents[1]
+STORAGE_DIR = BASE_DIR / "storage"
+UPLOAD_DIR = STORAGE_DIR / "uploads"
+PREVIEW_DIR = STORAGE_DIR / "previews"
+WATERMARK_DIR = STORAGE_DIR / "watermarks"
+OUTPUT_DIR = STORAGE_DIR / "outputs"
+TMP_DIR = STORAGE_DIR / "tmp"
+
+for directory in (UPLOAD_DIR, PREVIEW_DIR, WATERMARK_DIR, OUTPUT_DIR, TMP_DIR):
+    directory.mkdir(parents=True, exist_ok=True)
+
+VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
+IMAGE_SUFFIXES = {".png"}
+DEFAULT_FONT_FILE = Path(os.getenv("WATERMARK_FONT_FILE", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+
+jobs: dict[str, dict[str, Any]] = {}
+
+
+class UploadVideoResponse(BaseModel):
+    video_id: str
+    filename: str
+    preview_url: str
+
+
+class UploadWatermarkImageResponse(BaseModel):
+    image_asset_id: str
+    filename: str
+    image_url: str
+
+
+class TextWatermarkConfig(BaseModel):
+    x: float = Field(ge=0)
+    y: float = Field(ge=0)
+    width: float | None = Field(default=None, ge=1)
+    opacity: float = Field(default=1, ge=0, le=1)
+    text: str = Field(min_length=1, max_length=300)
+    font_size: int = Field(default=48, ge=8, le=500)
+    color: str = "#ffffff"
+
+
+class ImageWatermarkConfig(BaseModel):
+    x: float = Field(ge=0)
+    y: float = Field(ge=0)
+    width: float = Field(ge=1)
+    height: float = Field(ge=1)
+    opacity: float = Field(default=1, ge=0, le=1)
+    image_asset_id: str
+
+
+class ProcessVideoRequest(BaseModel):
+    text_watermark: TextWatermarkConfig | None = None
+    image_watermark: ImageWatermarkConfig | None = None
+
+    @model_validator(mode="after")
+    def validate_any_watermark(self) -> "ProcessVideoRequest":
+        if not self.text_watermark and not self.image_watermark:
+            raise ValueError("At least one watermark is required")
+        return self
+
+
+class ProcessVideoResponse(BaseModel):
+    job_id: str
+    status_url: str
+
+
+class JobResponse(BaseModel):
+    job_id: str
+    video_id: str
+    status: str
+    message: str | None = None
+    output_url: str | None = None
+    download_url: str | None = None
+
+
+app = FastAPI(title="Video Watermark Editor API")
+
+cors_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if origin.strip()
+]
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_origins,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+app.mount("/media", StaticFiles(directory=STORAGE_DIR), name="media")
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/api/videos", response_model=UploadVideoResponse)
+async def upload_video(file: UploadFile = File(...)) -> UploadVideoResponse:
+    suffix = validate_suffix(file.filename, VIDEO_SUFFIXES, "Unsupported video format")
+    video_id = uuid.uuid4().hex
+    stored_name = f"{video_id}{suffix}"
+    stored_path = UPLOAD_DIR / stored_name
+    preview_path = PREVIEW_DIR / f"{video_id}.jpg"
+
+    with stored_path.open("wb") as output:
+        shutil.copyfileobj(file.file, output)
+
+    try:
+        extract_first_frame(stored_path, preview_path)
+    except Exception:
+        stored_path.unlink(missing_ok=True)
+        preview_path.unlink(missing_ok=True)
+        raise
+
+    return UploadVideoResponse(
+        video_id=video_id,
+        filename=file.filename or stored_name,
+        preview_url=f"/media/previews/{preview_path.name}",
+    )
+
+
+@app.post("/api/watermarks/images", response_model=UploadWatermarkImageResponse)
+async def upload_watermark_image(file: UploadFile = File(...)) -> UploadWatermarkImageResponse:
+    suffix = validate_suffix(file.filename, IMAGE_SUFFIXES, "Only PNG watermark images are supported")
+    image_asset_id = uuid.uuid4().hex
+    stored_name = f"{image_asset_id}{suffix}"
+    stored_path = WATERMARK_DIR / stored_name
+
+    with stored_path.open("wb") as output:
+        shutil.copyfileobj(file.file, output)
+
+    return UploadWatermarkImageResponse(
+        image_asset_id=image_asset_id,
+        filename=file.filename or stored_name,
+        image_url=f"/media/watermarks/{stored_path.name}",
+    )
+
+
+@app.post("/api/videos/{video_id}/process", response_model=ProcessVideoResponse)
+def process_video(
+    video_id: str,
+    payload: ProcessVideoRequest,
+    background_tasks: BackgroundTasks,
+) -> ProcessVideoResponse:
+    input_path = find_uploaded_video(video_id)
+    validate_text_watermark(payload.text_watermark)
+    validate_image_watermark(payload.image_watermark)
+
+    job_id = uuid.uuid4().hex
+    jobs[job_id] = {
+        "job_id": job_id,
+        "video_id": video_id,
+        "input_path": str(input_path),
+        "status": "queued",
+        "message": None,
+        "output_filename": None,
+    }
+    background_tasks.add_task(process_video_job, job_id, video_id, payload)
+
+    return ProcessVideoResponse(job_id=job_id, status_url=f"/api/jobs/{job_id}")
+
+
+@app.get("/api/jobs/{job_id}", response_model=JobResponse)
+def get_job(job_id: str) -> JobResponse:
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return format_job_response(job)
+
+
+@app.get("/api/jobs/{job_id}/download")
+def download_job_result(job_id: str) -> FileResponse:
+    job = jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    if job["status"] != "completed" or not job.get("output_filename"):
+        raise HTTPException(status_code=409, detail="Job is not completed")
+
+    output_path = OUTPUT_DIR / job["output_filename"]
+    if not output_path.exists():
+        raise HTTPException(status_code=404, detail="Output file not found")
+
+    return FileResponse(
+        output_path,
+        media_type="video/mp4",
+        filename=f"watermarked-{job['video_id']}.mp4",
+    )
+
+
+def validate_suffix(filename: str | None, allowed: set[str], message: str) -> str:
+    suffix = Path(filename or "").suffix.lower()
+    if suffix not in allowed:
+        raise HTTPException(status_code=400, detail=message)
+    return suffix
+
+
+def ensure_ffmpeg() -> None:
+    if not shutil.which("ffmpeg"):
+        raise HTTPException(status_code=500, detail="FFmpeg is not installed or not available on PATH")
+
+
+def run_ffmpeg(args: list[str]) -> None:
+    ensure_ffmpeg()
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        stderr = (result.stderr or "FFmpeg failed").strip()
+        raise RuntimeError(stderr[-4000:])
+
+
+def extract_first_frame(input_path: Path, output_path: Path) -> None:
+    try:
+        run_ffmpeg(
+            [
+                "ffmpeg",
+                "-y",
+                "-i",
+                str(input_path),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "2",
+                str(output_path),
+            ]
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=422, detail=f"Unable to extract video preview: {exc}") from exc
+
+
+def find_uploaded_video(video_id: str) -> Path:
+    if not re.fullmatch(r"[a-f0-9]{32}", video_id):
+        raise HTTPException(status_code=404, detail="Video not found")
+
+    matches = list(UPLOAD_DIR.glob(f"{video_id}.*"))
+    if not matches:
+        raise HTTPException(status_code=404, detail="Video not found")
+    return matches[0]
+
+
+def validate_text_watermark(watermark: TextWatermarkConfig | None) -> None:
+    if not watermark:
+        return
+    if not watermark.text.strip():
+        raise HTTPException(status_code=400, detail="Text watermark requires text")
+
+
+def validate_image_watermark(watermark: ImageWatermarkConfig | None) -> None:
+    if not watermark:
+        return
+    image_path = WATERMARK_DIR / f"{watermark.image_asset_id}.png"
+    if not image_path.exists():
+        raise HTTPException(status_code=404, detail="Watermark image not found")
+
+
+def process_video_job(job_id: str, video_id: str, payload: ProcessVideoRequest) -> None:
+    job = jobs[job_id]
+    job["status"] = "processing"
+
+    input_path = find_uploaded_video(video_id)
+    output_filename = f"{video_id}-{job_id}.mp4"
+    output_path = OUTPUT_DIR / output_filename
+    text_file = TMP_DIR / f"{job_id}.txt"
+
+    try:
+        command = build_ffmpeg_command(input_path, output_path, payload, job_id)
+        run_ffmpeg(command)
+    except Exception as exc:
+        job["status"] = "failed"
+        job["message"] = str(exc)
+        output_path.unlink(missing_ok=True)
+        text_file.unlink(missing_ok=True)
+        return
+
+    job["status"] = "completed"
+    job["message"] = "Processing completed"
+    job["output_filename"] = output_filename
+    text_file.unlink(missing_ok=True)
+
+
+def build_ffmpeg_command(input_path: Path, output_path: Path, payload: ProcessVideoRequest, job_id: str) -> list[str]:
+    text_watermark = payload.text_watermark
+    image_watermark = payload.image_watermark
+
+    if text_watermark and image_watermark:
+        return build_combined_watermark_command(input_path, output_path, text_watermark, image_watermark, job_id)
+    if text_watermark:
+        return build_text_watermark_command(input_path, output_path, text_watermark, job_id)
+    if image_watermark:
+        return build_image_watermark_command(input_path, output_path, image_watermark)
+    raise RuntimeError("At least one watermark is required")
+
+
+def build_text_watermark_command(
+    input_path: Path,
+    output_path: Path,
+    watermark: TextWatermarkConfig,
+    job_id: str,
+) -> list[str]:
+    text_file = TMP_DIR / f"{job_id}.txt"
+    text_file.write_text(watermark.text, encoding="utf-8")
+
+    font_size = int(watermark.font_size)
+    color = normalize_drawtext_color(watermark.color)
+    opacity = clamp_opacity(watermark.opacity)
+    x = round(watermark.x)
+    y = round(watermark.y)
+
+    drawtext_parts = [
+        f"textfile={escape_filter_value(str(text_file))}",
+        f"fontcolor={color}@{opacity:.3f}",
+        f"fontsize={font_size}",
+        f"x={x}",
+        f"y={y}",
+    ]
+    if DEFAULT_FONT_FILE.exists():
+        drawtext_parts.insert(0, f"fontfile={escape_filter_value(str(DEFAULT_FONT_FILE))}")
+
+    filter_value = "drawtext=" + ":".join(drawtext_parts)
+    return [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_path),
+        "-vf",
+        filter_value,
+        *encoding_args(),
+        str(output_path),
+    ]
+
+
+def build_image_watermark_command(input_path: Path, output_path: Path, watermark: ImageWatermarkConfig) -> list[str]:
+    image_path = WATERMARK_DIR / f"{watermark.image_asset_id}.png"
+    width = max(1, round(watermark.width))
+    height = max(1, round(watermark.height))
+    x = round(watermark.x)
+    y = round(watermark.y)
+    opacity = clamp_opacity(watermark.opacity)
+
+    filter_value = (
+        f"[1:v]format=rgba,scale={width}:{height},colorchannelmixer=aa={opacity:.3f}[wm];"
+        f"[0:v][wm]overlay={x}:{y}:format=auto"
+    )
+
+    return [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_path),
+        "-i",
+        str(image_path),
+        "-filter_complex",
+        filter_value,
+        *encoding_args(),
+        str(output_path),
+    ]
+
+
+def build_combined_watermark_command(
+    input_path: Path,
+    output_path: Path,
+    text_watermark: TextWatermarkConfig,
+    image_watermark: ImageWatermarkConfig,
+    job_id: str,
+) -> list[str]:
+    image_path = WATERMARK_DIR / f"{image_watermark.image_asset_id}.png"
+    text_file = TMP_DIR / f"{job_id}.txt"
+    text_file.write_text(text_watermark.text, encoding="utf-8")
+
+    font_size = int(text_watermark.font_size)
+    text_color = normalize_drawtext_color(text_watermark.color)
+    text_opacity = clamp_opacity(text_watermark.opacity)
+    text_x = round(text_watermark.x)
+    text_y = round(text_watermark.y)
+
+    width = max(1, round(image_watermark.width))
+    height = max(1, round(image_watermark.height))
+    image_x = round(image_watermark.x)
+    image_y = round(image_watermark.y)
+    image_opacity = clamp_opacity(image_watermark.opacity)
+
+    drawtext_parts = [
+        f"textfile={escape_filter_value(str(text_file))}",
+        f"fontcolor={text_color}@{text_opacity:.3f}",
+        f"fontsize={font_size}",
+        f"x={text_x}",
+        f"y={text_y}",
+    ]
+    if DEFAULT_FONT_FILE.exists():
+        drawtext_parts.insert(0, f"fontfile={escape_filter_value(str(DEFAULT_FONT_FILE))}")
+
+    filter_value = (
+        f"[1:v]format=rgba,scale={width}:{height},colorchannelmixer=aa={image_opacity:.3f}[wm];"
+        f"[0:v][wm]overlay={image_x}:{image_y}:format=auto[base];"
+        f"[base]drawtext={':'.join(drawtext_parts)}"
+    )
+
+    return [
+        "ffmpeg",
+        "-y",
+        "-i",
+        str(input_path),
+        "-i",
+        str(image_path),
+        "-filter_complex",
+        filter_value,
+        *encoding_args(),
+        str(output_path),
+    ]
+
+
+def encoding_args() -> list[str]:
+    return [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-movflags",
+        "+faststart",
+    ]
+
+
+def normalize_drawtext_color(color: str) -> str:
+    color = color.strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+        return "0x" + color[1:]
+    if re.fullmatch(r"[0-9a-fA-F]{6}", color):
+        return "0x" + color
+    return "white"
+
+
+def clamp_opacity(value: float) -> float:
+    return max(0.0, min(1.0, float(value)))
+
+
+def escape_filter_value(value: str) -> str:
+    return value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+
+
+def format_job_response(job: dict[str, Any]) -> JobResponse:
+    output_filename = job.get("output_filename")
+    output_url = f"/media/outputs/{output_filename}" if output_filename else None
+    download_url = f"/api/jobs/{job['job_id']}/download" if output_filename else None
+
+    return JobResponse(
+        job_id=job["job_id"],
+        video_id=job["video_id"],
+        status=job["status"],
+        message=job.get("message"),
+        output_url=output_url,
+        download_url=download_url,
+    )
