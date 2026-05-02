@@ -1,6 +1,6 @@
-import { Download, Image as ImageIcon, Loader2, Play, Upload } from "lucide-react";
+import { Download, Image as ImageIcon, Loader2, Play, RotateCcw, Upload, ZoomIn, ZoomOut } from "lucide-react";
 import type Konva from "konva";
-import { ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, WheelEvent as ReactWheelEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Ellipse as KonvaEllipse,
   Image as KonvaImage,
@@ -59,6 +59,12 @@ type ShapeCornerRadiusKey =
 const MIN_TEXT_WIDTH = 40;
 const MIN_FONT_SIZE = 8;
 const MIN_WATERMARK_SIZE = 12;
+const MIN_PREVIEW_ZOOM_PERCENT = 25;
+const MAX_PREVIEW_ZOOM_PERCENT = 400;
+const PREVIEW_ZOOM_STEP = 10;
+const DEFAULT_PREVIEW_ZOOM_PERCENT = 100;
+const WHEEL_ZOOM_PERCENT_PER_PIXEL = 0.2;
+const MAX_WHEEL_ZOOM_DELTA_PERCENT = 30;
 
 const SHAPE_CORNER_RADIUS_FIELDS: Array<{ key: ShapeCornerRadiusKey; label: string }> = [
   { key: "cornerRadiusTopLeft", label: "左上" },
@@ -173,6 +179,7 @@ function App() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [canvasWidth, setCanvasWidth] = useState(720);
+  const [previewZoomPercent, setPreviewZoomPercent] = useState(DEFAULT_PREVIEW_ZOOM_PERCENT);
   const [selectedWatermark, setSelectedWatermark] = useState<WatermarkSelection>("text");
 
   const editorRef = useRef<HTMLDivElement | null>(null);
@@ -186,12 +193,13 @@ function App() {
   const [previewImage, previewSize] = useHtmlImage(previewUrl);
   const [watermarkImage, watermarkImageSize] = useHtmlImage(imageWatermark.imageUrl);
 
-  const stageScale = useMemo(() => {
+  const fitStageScale = useMemo(() => {
     if (!previewSize.width || !previewSize.height) {
       return 1;
     }
     return Math.min(1, canvasWidth / previewSize.width);
   }, [canvasWidth, previewSize.height, previewSize.width]);
+  const stageScale = fitStageScale * (previewZoomPercent / DEFAULT_PREVIEW_ZOOM_PERCENT);
 
   const stageWidth = Math.max(1, Math.round((previewSize.width || canvasWidth) * stageScale));
   const stageHeight = Math.max(1, Math.round((previewSize.height || 420) * stageScale));
@@ -358,11 +366,71 @@ function App() {
     [updateShapeWatermark],
   );
 
+  const updatePreviewZoom = useCallback((value: number) => {
+    setPreviewZoomPercent(clampPreviewZoomPercent(value));
+  }, []);
+
   const handleStagePointerDown = useCallback((event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
     if (event.target === event.target.getStage()) {
       setSelectedWatermark(null);
     }
   }, []);
+
+  const handlePreviewWheel = useCallback(
+    (event: ReactWheelEvent<HTMLDivElement>) => {
+      if (!previewImage) {
+        return;
+      }
+
+      if (event.ctrlKey || event.metaKey) {
+        const zoomDelta = getWheelZoomPercent(event.deltaY, event.deltaMode);
+        const nextZoomPercent = clampPreviewZoomPercent(previewZoomPercent + zoomDelta);
+        if (zoomDelta === 0 || Math.abs(nextZoomPercent - previewZoomPercent) < 0.01) {
+          return;
+        }
+
+        event.preventDefault();
+
+        const frame = event.currentTarget;
+        const stageElement = frame.querySelector<HTMLElement>(".konvajs-content");
+        const clientX = event.clientX;
+        const clientY = event.clientY;
+        const stageRect = stageElement?.getBoundingClientRect();
+        const pointerStageX = stageRect ? clientX - stageRect.left : 0;
+        const pointerStageY = stageRect ? clientY - stageRect.top : 0;
+        const zoomRatio = nextZoomPercent / previewZoomPercent;
+
+        setPreviewZoomPercent(nextZoomPercent);
+        window.requestAnimationFrame(() => {
+          const nextStageRect = stageElement?.getBoundingClientRect();
+          if (!nextStageRect) {
+            return;
+          }
+
+          frame.scrollLeft += nextStageRect.left + pointerStageX * zoomRatio - clientX;
+          frame.scrollTop += nextStageRect.top + pointerStageY * zoomRatio - clientY;
+        });
+        return;
+      }
+
+      const shouldPanHorizontally = event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY);
+      const wheelDelta = shouldPanHorizontally
+        ? getWheelDeltaPixels(event.deltaX || event.deltaY, event.deltaMode)
+        : getWheelDeltaPixels(event.deltaY, event.deltaMode);
+
+      if (wheelDelta === 0) {
+        return;
+      }
+
+      event.preventDefault();
+      event.currentTarget.scrollBy({
+        left: shouldPanHorizontally ? wheelDelta : 0,
+        top: shouldPanHorizontally ? 0 : wheelDelta,
+        behavior: "auto",
+      });
+    },
+    [previewImage, previewZoomPercent],
+  );
 
   const handleTextDragEnd = useCallback(
     (event: Konva.KonvaEventObject<DragEvent>) => {
@@ -973,127 +1041,172 @@ function App() {
               <span className="eyebrow">首帧预览</span>
               <strong>{video?.filename ?? "尚未上传视频"}</strong>
             </div>
-            {previewSize.width && previewSize.height ? (
-              <span>
-                {previewSize.width} x {previewSize.height}
-              </span>
-            ) : null}
+            <div className="preview-toolbar-actions">
+              {previewSize.width && previewSize.height ? (
+                <span>
+                  {previewSize.width} x {previewSize.height}
+                </span>
+              ) : null}
+              <div className="zoom-control" aria-label="画面大小">
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => updatePreviewZoom(previewZoomPercent - PREVIEW_ZOOM_STEP)}
+                  disabled={!previewImage || previewZoomPercent <= MIN_PREVIEW_ZOOM_PERCENT}
+                  title="缩小"
+                >
+                  <ZoomOut size={16} aria-hidden="true" />
+                </button>
+                <label>
+                  <span>画面大小 {previewZoomPercent}%</span>
+                  <input
+                    type="range"
+                    min={MIN_PREVIEW_ZOOM_PERCENT}
+                    max={MAX_PREVIEW_ZOOM_PERCENT}
+                    step={PREVIEW_ZOOM_STEP}
+                    value={previewZoomPercent}
+                    onChange={(event) => updatePreviewZoom(Number(event.target.value))}
+                    disabled={!previewImage}
+                  />
+                </label>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => updatePreviewZoom(previewZoomPercent + PREVIEW_ZOOM_STEP)}
+                  disabled={!previewImage || previewZoomPercent >= MAX_PREVIEW_ZOOM_PERCENT}
+                  title="放大"
+                >
+                  <ZoomIn size={16} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => updatePreviewZoom(DEFAULT_PREVIEW_ZOOM_PERCENT)}
+                  disabled={!previewImage || previewZoomPercent === DEFAULT_PREVIEW_ZOOM_PERCENT}
+                  title="重置"
+                >
+                  <RotateCcw size={16} aria-hidden="true" />
+                </button>
+              </div>
+            </div>
           </div>
 
-          <div className="canvas-frame" ref={editorRef}>
+          <div className="canvas-frame" ref={editorRef} onWheel={handlePreviewWheel}>
             {previewImage ? (
-              <Stage
-                width={stageWidth}
-                height={stageHeight}
-                scaleX={stageScale}
-                scaleY={stageScale}
-                onMouseDown={handleStagePointerDown}
-                onTouchStart={handleStagePointerDown}
-              >
-                <Layer>
-                  <KonvaImage image={previewImage} width={previewSize.width} height={previewSize.height} listening={false} />
-                  <Rect
-                    x={0}
-                    y={0}
-                    width={previewSize.width}
-                    height={previewSize.height}
-                    stroke="#1f2937"
-                    strokeWidth={1 / stageScale}
-                    listening={false}
-                  />
-                  {canShowImageWatermark && watermarkImage ? (
-                    <KonvaImage
-                      ref={imageRef}
-                      image={watermarkImage}
-                      x={imageWatermark.x}
-                      y={imageWatermark.y}
-                      width={imageWatermark.width || watermarkImageSize.width}
-                      height={imageWatermark.height || watermarkImageSize.height}
-                      opacity={imageWatermark.opacity}
-                      draggable
-                      onClick={() => setSelectedWatermark("image")}
-                      onTap={() => setSelectedWatermark("image")}
-                      onDragStart={() => setSelectedWatermark("image")}
-                      onDragEnd={handleImageDragEnd}
-                      onTransformEnd={handleImageTransformEnd}
-                    />
-                  ) : null}
-                  {hasShapeWatermark && shapeWatermark.shape === "rectangle" ? (
+              <div className="stage-scroll-area">
+                <Stage
+                  width={stageWidth}
+                  height={stageHeight}
+                  scaleX={stageScale}
+                  scaleY={stageScale}
+                  onMouseDown={handleStagePointerDown}
+                  onTouchStart={handleStagePointerDown}
+                >
+                  <Layer>
+                    <KonvaImage image={previewImage} width={previewSize.width} height={previewSize.height} listening={false} />
                     <Rect
-                      ref={shapeRectRef}
-                      x={shapeWatermark.x}
-                      y={shapeWatermark.y}
-                      width={shapeWatermark.width}
-                      height={shapeWatermark.height}
-                      cornerRadius={getShapeCornerRadii(shapeWatermark)}
-                      fill={shapeWatermark.color}
-                      opacity={shapeWatermark.opacity}
-                      draggable
-                      onClick={() => setSelectedWatermark("shape")}
-                      onTap={() => setSelectedWatermark("shape")}
-                      onDragStart={() => setSelectedWatermark("shape")}
-                      onDragEnd={handleRectDragEnd}
-                      onTransformEnd={handleRectTransformEnd}
+                      x={0}
+                      y={0}
+                      width={previewSize.width}
+                      height={previewSize.height}
+                      stroke="#1f2937"
+                      strokeWidth={1 / stageScale}
+                      listening={false}
                     />
-                  ) : null}
-                  {hasShapeWatermark && shapeWatermark.shape === "ellipse" ? (
-                    <KonvaEllipse
-                      ref={shapeEllipseRef}
-                      x={shapeWatermark.x + shapeWatermark.width / 2}
-                      y={shapeWatermark.y + shapeWatermark.height / 2}
-                      radiusX={shapeWatermark.width / 2}
-                      radiusY={shapeWatermark.height / 2}
-                      fill={shapeWatermark.color}
-                      opacity={shapeWatermark.opacity}
-                      draggable
-                      onClick={() => setSelectedWatermark("shape")}
-                      onTap={() => setSelectedWatermark("shape")}
-                      onDragStart={() => setSelectedWatermark("shape")}
-                      onDragEnd={handleEllipseDragEnd}
-                      onTransformEnd={handleEllipseTransformEnd}
+                    {canShowImageWatermark && watermarkImage ? (
+                      <KonvaImage
+                        ref={imageRef}
+                        image={watermarkImage}
+                        x={imageWatermark.x}
+                        y={imageWatermark.y}
+                        width={imageWatermark.width || watermarkImageSize.width}
+                        height={imageWatermark.height || watermarkImageSize.height}
+                        opacity={imageWatermark.opacity}
+                        draggable
+                        onClick={() => setSelectedWatermark("image")}
+                        onTap={() => setSelectedWatermark("image")}
+                        onDragStart={() => setSelectedWatermark("image")}
+                        onDragEnd={handleImageDragEnd}
+                        onTransformEnd={handleImageTransformEnd}
+                      />
+                    ) : null}
+                    {hasShapeWatermark && shapeWatermark.shape === "rectangle" ? (
+                      <Rect
+                        ref={shapeRectRef}
+                        x={shapeWatermark.x}
+                        y={shapeWatermark.y}
+                        width={shapeWatermark.width}
+                        height={shapeWatermark.height}
+                        cornerRadius={getShapeCornerRadii(shapeWatermark)}
+                        fill={shapeWatermark.color}
+                        opacity={shapeWatermark.opacity}
+                        draggable
+                        onClick={() => setSelectedWatermark("shape")}
+                        onTap={() => setSelectedWatermark("shape")}
+                        onDragStart={() => setSelectedWatermark("shape")}
+                        onDragEnd={handleRectDragEnd}
+                        onTransformEnd={handleRectTransformEnd}
+                      />
+                    ) : null}
+                    {hasShapeWatermark && shapeWatermark.shape === "ellipse" ? (
+                      <KonvaEllipse
+                        ref={shapeEllipseRef}
+                        x={shapeWatermark.x + shapeWatermark.width / 2}
+                        y={shapeWatermark.y + shapeWatermark.height / 2}
+                        radiusX={shapeWatermark.width / 2}
+                        radiusY={shapeWatermark.height / 2}
+                        fill={shapeWatermark.color}
+                        opacity={shapeWatermark.opacity}
+                        draggable
+                        onClick={() => setSelectedWatermark("shape")}
+                        onTap={() => setSelectedWatermark("shape")}
+                        onDragStart={() => setSelectedWatermark("shape")}
+                        onDragEnd={handleEllipseDragEnd}
+                        onTransformEnd={handleEllipseTransformEnd}
+                      />
+                    ) : null}
+                    {hasTextWatermark ? (
+                      <KonvaText
+                        ref={textRef}
+                        x={textWatermark.x}
+                        y={textWatermark.y}
+                        width={textWatermark.width}
+                        text={textWatermark.text || "Watermark"}
+                        fontSize={textWatermark.fontSize}
+                        fontFamily={getFontCssFamily(textWatermark.fontFamily)}
+                        fill={textWatermark.color}
+                        opacity={textWatermark.opacity}
+                        draggable
+                        onClick={() => setSelectedWatermark("text")}
+                        onTap={() => setSelectedWatermark("text")}
+                        onDragStart={() => setSelectedWatermark("text")}
+                        onDragEnd={handleTextDragEnd}
+                        onTransformEnd={handleTextTransformEnd}
+                      />
+                    ) : null}
+                    <Transformer
+                      ref={transformerRef}
+                      rotateEnabled={false}
+                      keepRatio={false}
+                      flipEnabled={false}
+                      anchorSize={10 / stageScale}
+                      borderStroke="#2563eb"
+                      borderStrokeWidth={1.5 / stageScale}
+                      anchorStroke="#2563eb"
+                      anchorFill="#ffffff"
+                      anchorStrokeWidth={1.5 / stageScale}
+                      boundBoxFunc={(oldBox, newBox) => {
+                        const minWidth = selectedWatermark === "text" ? MIN_TEXT_WIDTH : MIN_WATERMARK_SIZE;
+                        const minHeight = selectedWatermark === "text" ? MIN_FONT_SIZE : MIN_WATERMARK_SIZE;
+                        if (Math.abs(newBox.width) < minWidth || Math.abs(newBox.height) < minHeight) {
+                          return oldBox;
+                        }
+                        return newBox;
+                      }}
                     />
-                  ) : null}
-                  {hasTextWatermark ? (
-                    <KonvaText
-                      ref={textRef}
-                      x={textWatermark.x}
-                      y={textWatermark.y}
-                      width={textWatermark.width}
-                      text={textWatermark.text || "Watermark"}
-                      fontSize={textWatermark.fontSize}
-                      fontFamily={getFontCssFamily(textWatermark.fontFamily)}
-                      fill={textWatermark.color}
-                      opacity={textWatermark.opacity}
-                      draggable
-                      onClick={() => setSelectedWatermark("text")}
-                      onTap={() => setSelectedWatermark("text")}
-                      onDragStart={() => setSelectedWatermark("text")}
-                      onDragEnd={handleTextDragEnd}
-                      onTransformEnd={handleTextTransformEnd}
-                    />
-                  ) : null}
-                  <Transformer
-                    ref={transformerRef}
-                    rotateEnabled={false}
-                    keepRatio={false}
-                    flipEnabled={false}
-                    anchorSize={10 / stageScale}
-                    borderStroke="#2563eb"
-                    borderStrokeWidth={1.5 / stageScale}
-                    anchorStroke="#2563eb"
-                    anchorFill="#ffffff"
-                    anchorStrokeWidth={1.5 / stageScale}
-                    boundBoxFunc={(oldBox, newBox) => {
-                      const minWidth = selectedWatermark === "text" ? MIN_TEXT_WIDTH : MIN_WATERMARK_SIZE;
-                      const minHeight = selectedWatermark === "text" ? MIN_FONT_SIZE : MIN_WATERMARK_SIZE;
-                      if (Math.abs(newBox.width) < minWidth || Math.abs(newBox.height) < minHeight) {
-                        return oldBox;
-                      }
-                      return newBox;
-                    }}
-                  />
-                </Layer>
-              </Stage>
+                  </Layer>
+                </Stage>
+              </div>
             ) : (
               <div className="empty-preview">
                 <Upload size={34} aria-hidden="true" />
@@ -1131,6 +1244,35 @@ function getMaxShapeCornerRadius(width: number, height: number) {
 function clampCornerRadius(value: number, maxRadius: number) {
   const safeValue = Number.isFinite(value) ? value : 0;
   return Math.min(maxRadius, Math.max(0, safeValue));
+}
+
+function clampPreviewZoomPercent(value: number) {
+  const safeValue = Number.isFinite(value) ? value : DEFAULT_PREVIEW_ZOOM_PERCENT;
+  return Math.min(MAX_PREVIEW_ZOOM_PERCENT, Math.max(MIN_PREVIEW_ZOOM_PERCENT, safeValue));
+}
+
+function getWheelDeltaPixels(delta: number, deltaMode: number) {
+  if (!Number.isFinite(delta) || delta === 0) {
+    return 0;
+  }
+
+  if (deltaMode === 1) {
+    return delta * 16;
+  }
+  if (deltaMode === 2) {
+    return delta * 240;
+  }
+  return delta;
+}
+
+function getWheelZoomPercent(delta: number, deltaMode: number) {
+  const deltaPixels = getWheelDeltaPixels(delta, deltaMode);
+  if (deltaPixels === 0) {
+    return 0;
+  }
+
+  const zoomDelta = -deltaPixels * WHEEL_ZOOM_PERCENT_PER_PIXEL;
+  return Math.max(-MAX_WHEEL_ZOOM_DELTA_PERCENT, Math.min(MAX_WHEEL_ZOOM_DELTA_PERCENT, zoomDelta));
 }
 
 function getShapeCornerRadii(watermark: ShapeWatermarkState): [number, number, number, number] {
