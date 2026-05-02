@@ -3,10 +3,12 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 import subprocess
 import uuid
+import zlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -29,6 +31,24 @@ for directory in (UPLOAD_DIR, PREVIEW_DIR, WATERMARK_DIR, OUTPUT_DIR, TMP_DIR):
 VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
 IMAGE_SUFFIXES = {".png"}
 DEFAULT_FONT_FILE = Path(os.getenv("WATERMARK_FONT_FILE", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
+FontFamily = Literal[
+    "dejavu_sans",
+    "dejavu_serif",
+    "dejavu_mono",
+    "liberation_sans",
+    "liberation_serif",
+    "wqy_microhei",
+]
+DEFAULT_FONT_FAMILY: FontFamily = "dejavu_sans"
+ShapeKind = Literal["rectangle", "ellipse"]
+FONT_FILES: dict[str, Path] = {
+    "dejavu_sans": DEFAULT_FONT_FILE,
+    "dejavu_serif": Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
+    "dejavu_mono": Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+    "liberation_sans": Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+    "liberation_serif": Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"),
+    "wqy_microhei": Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+}
 
 jobs: dict[str, dict[str, Any]] = {}
 
@@ -52,6 +72,7 @@ class TextWatermarkConfig(BaseModel):
     opacity: float = Field(default=1, ge=0, le=1)
     text: str = Field(min_length=1, max_length=300)
     font_size: int = Field(default=48, ge=8, le=500)
+    font_family: FontFamily = DEFAULT_FONT_FAMILY
     color: str = "#ffffff"
 
 
@@ -64,13 +85,24 @@ class ImageWatermarkConfig(BaseModel):
     image_asset_id: str
 
 
+class ShapeWatermarkConfig(BaseModel):
+    x: float = Field(ge=0)
+    y: float = Field(ge=0)
+    width: float = Field(ge=1, le=4096)
+    height: float = Field(ge=1, le=4096)
+    opacity: float = Field(default=1, ge=0, le=1)
+    shape: ShapeKind = "rectangle"
+    color: str = "#22c55e"
+
+
 class ProcessVideoRequest(BaseModel):
     text_watermark: TextWatermarkConfig | None = None
     image_watermark: ImageWatermarkConfig | None = None
+    shape_watermark: ShapeWatermarkConfig | None = None
 
     @model_validator(mode="after")
     def validate_any_watermark(self) -> "ProcessVideoRequest":
-        if not self.text_watermark and not self.image_watermark:
+        if not self.text_watermark and not self.image_watermark and not self.shape_watermark:
             raise ValueError("At least one watermark is required")
         return self
 
@@ -83,7 +115,7 @@ class ProcessVideoResponse(BaseModel):
 class JobResponse(BaseModel):
     job_id: str
     video_id: str
-    status: str
+    status: Literal["queued", "processing", "completed", "failed"]
     message: str | None = None
     output_url: str | None = None
     download_url: str | None = None
@@ -167,6 +199,7 @@ def process_video(
     input_path = find_uploaded_video(video_id)
     validate_text_watermark(payload.text_watermark)
     validate_image_watermark(payload.image_watermark)
+    validate_shape_watermark(payload.shape_watermark)
 
     job_id = uuid.uuid4().hex
     jobs[job_id] = {
@@ -273,6 +306,15 @@ def validate_image_watermark(watermark: ImageWatermarkConfig | None) -> None:
         raise HTTPException(status_code=404, detail="Watermark image not found")
 
 
+def validate_shape_watermark(watermark: ShapeWatermarkConfig | None) -> None:
+    if not watermark:
+        return
+    try:
+        parse_hex_color(watermark.color)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Shape watermark color must be a hex color") from exc
+
+
 def process_video_job(job_id: str, video_id: str, payload: ProcessVideoRequest) -> None:
     job = jobs[job_id]
     job["status"] = "processing"
@@ -281,6 +323,7 @@ def process_video_job(job_id: str, video_id: str, payload: ProcessVideoRequest) 
     output_filename = f"{video_id}-{job_id}.mp4"
     output_path = OUTPUT_DIR / output_filename
     text_file = TMP_DIR / f"{job_id}.txt"
+    shape_file = TMP_DIR / f"{job_id}-shape.png"
 
     try:
         command = build_ffmpeg_command(input_path, output_path, payload, job_id)
@@ -290,18 +333,30 @@ def process_video_job(job_id: str, video_id: str, payload: ProcessVideoRequest) 
         job["message"] = str(exc)
         output_path.unlink(missing_ok=True)
         text_file.unlink(missing_ok=True)
+        shape_file.unlink(missing_ok=True)
         return
 
     job["status"] = "completed"
     job["message"] = "Processing completed"
     job["output_filename"] = output_filename
     text_file.unlink(missing_ok=True)
+    shape_file.unlink(missing_ok=True)
 
 
 def build_ffmpeg_command(input_path: Path, output_path: Path, payload: ProcessVideoRequest, job_id: str) -> list[str]:
     text_watermark = payload.text_watermark
     image_watermark = payload.image_watermark
+    shape_watermark = payload.shape_watermark
 
+    if shape_watermark:
+        return build_shape_pipeline_command(
+            input_path,
+            output_path,
+            text_watermark,
+            image_watermark,
+            shape_watermark,
+            job_id,
+        )
     if text_watermark and image_watermark:
         return build_combined_watermark_command(input_path, output_path, text_watermark, image_watermark, job_id)
     if text_watermark:
@@ -320,23 +375,7 @@ def build_text_watermark_command(
     text_file = TMP_DIR / f"{job_id}.txt"
     text_file.write_text(watermark.text, encoding="utf-8")
 
-    font_size = int(watermark.font_size)
-    color = normalize_drawtext_color(watermark.color)
-    opacity = clamp_opacity(watermark.opacity)
-    x = round(watermark.x)
-    y = round(watermark.y)
-
-    drawtext_parts = [
-        f"textfile={escape_filter_value(str(text_file))}",
-        f"fontcolor={color}@{opacity:.3f}",
-        f"fontsize={font_size}",
-        f"x={x}",
-        f"y={y}",
-    ]
-    if DEFAULT_FONT_FILE.exists():
-        drawtext_parts.insert(0, f"fontfile={escape_filter_value(str(DEFAULT_FONT_FILE))}")
-
-    filter_value = "drawtext=" + ":".join(drawtext_parts)
+    filter_value = "drawtext=" + ":".join(build_drawtext_parts(watermark, text_file))
     return [
         "ffmpeg",
         "-y",
@@ -387,32 +426,16 @@ def build_combined_watermark_command(
     text_file = TMP_DIR / f"{job_id}.txt"
     text_file.write_text(text_watermark.text, encoding="utf-8")
 
-    font_size = int(text_watermark.font_size)
-    text_color = normalize_drawtext_color(text_watermark.color)
-    text_opacity = clamp_opacity(text_watermark.opacity)
-    text_x = round(text_watermark.x)
-    text_y = round(text_watermark.y)
-
     width = max(1, round(image_watermark.width))
     height = max(1, round(image_watermark.height))
     image_x = round(image_watermark.x)
     image_y = round(image_watermark.y)
     image_opacity = clamp_opacity(image_watermark.opacity)
 
-    drawtext_parts = [
-        f"textfile={escape_filter_value(str(text_file))}",
-        f"fontcolor={text_color}@{text_opacity:.3f}",
-        f"fontsize={font_size}",
-        f"x={text_x}",
-        f"y={text_y}",
-    ]
-    if DEFAULT_FONT_FILE.exists():
-        drawtext_parts.insert(0, f"fontfile={escape_filter_value(str(DEFAULT_FONT_FILE))}")
-
     filter_value = (
         f"[1:v]format=rgba,scale={width}:{height},colorchannelmixer=aa={image_opacity:.3f}[wm];"
         f"[0:v][wm]overlay={image_x}:{image_y}:format=auto[base];"
-        f"[base]drawtext={':'.join(drawtext_parts)}"
+        f"[base]drawtext={':'.join(build_drawtext_parts(text_watermark, text_file))}"
     )
 
     return [
@@ -427,6 +450,140 @@ def build_combined_watermark_command(
         *encoding_args(),
         str(output_path),
     ]
+
+
+def build_shape_pipeline_command(
+    input_path: Path,
+    output_path: Path,
+    text_watermark: TextWatermarkConfig | None,
+    image_watermark: ImageWatermarkConfig | None,
+    shape_watermark: ShapeWatermarkConfig,
+    job_id: str,
+) -> list[str]:
+    command = ["ffmpeg", "-y", "-i", str(input_path)]
+    filter_parts: list[str] = []
+    current_label = "[0:v]"
+    next_input_index = 1
+    next_filter_index = 0
+
+    def next_video_label() -> str:
+        nonlocal next_filter_index
+        label = f"[v{next_filter_index}]"
+        next_filter_index += 1
+        return label
+
+    if image_watermark:
+        image_path = WATERMARK_DIR / f"{image_watermark.image_asset_id}.png"
+        command.extend(["-i", str(image_path)])
+
+        width = max(1, round(image_watermark.width))
+        height = max(1, round(image_watermark.height))
+        image_x = round(image_watermark.x)
+        image_y = round(image_watermark.y)
+        image_opacity = clamp_opacity(image_watermark.opacity)
+        image_label = "[imagewm]"
+        output_label = next_video_label()
+
+        filter_parts.append(
+            f"[{next_input_index}:v]format=rgba,scale={width}:{height},"
+            f"colorchannelmixer=aa={image_opacity:.3f}{image_label}"
+        )
+        filter_parts.append(f"{current_label}{image_label}overlay={image_x}:{image_y}:format=auto{output_label}")
+        current_label = output_label
+        next_input_index += 1
+
+    shape_path = TMP_DIR / f"{job_id}-shape.png"
+    write_shape_png(shape_watermark, shape_path)
+    command.extend(["-i", str(shape_path)])
+
+    shape_x = round(shape_watermark.x)
+    shape_y = round(shape_watermark.y)
+    shape_label = "[shapewm]"
+    output_label = next_video_label()
+    filter_parts.append(f"[{next_input_index}:v]format=rgba{shape_label}")
+    filter_parts.append(f"{current_label}{shape_label}overlay={shape_x}:{shape_y}:format=auto{output_label}")
+    current_label = output_label
+
+    if text_watermark:
+        text_file = TMP_DIR / f"{job_id}.txt"
+        text_file.write_text(text_watermark.text, encoding="utf-8")
+
+        output_label = next_video_label()
+        filter_parts.append(f"{current_label}drawtext={':'.join(build_drawtext_parts(text_watermark, text_file))}{output_label}")
+        current_label = output_label
+
+    return [
+        *command,
+        "-filter_complex",
+        ";".join(filter_parts),
+        "-map",
+        current_label,
+        "-map",
+        "0:a?",
+        *encoding_args(),
+        str(output_path),
+    ]
+
+
+def build_drawtext_parts(watermark: TextWatermarkConfig, text_file: Path) -> list[str]:
+    font_size = int(watermark.font_size)
+    color = normalize_drawtext_color(watermark.color)
+    opacity = clamp_opacity(watermark.opacity)
+    x = round(watermark.x)
+    y = round(watermark.y)
+
+    drawtext_parts = [
+        f"textfile={escape_filter_value(str(text_file))}",
+        f"fontcolor={color}@{opacity:.3f}",
+        f"fontsize={font_size}",
+        f"x={x}",
+        f"y={y}",
+    ]
+    font_file = resolve_font_file(watermark.font_family)
+    if font_file:
+        drawtext_parts.insert(0, f"fontfile={escape_filter_value(str(font_file))}")
+    return drawtext_parts
+
+
+def write_shape_png(watermark: ShapeWatermarkConfig, output_path: Path) -> None:
+    width = max(1, round(watermark.width))
+    height = max(1, round(watermark.height))
+    red, green, blue = parse_hex_color(watermark.color)
+    alpha = round(clamp_opacity(watermark.opacity) * 255)
+
+    raw_rows = bytearray()
+    for y in range(height):
+        raw_rows.append(0)
+        for x in range(width):
+            pixel_alpha = alpha if shape_contains_pixel(watermark.shape, x, y, width, height) else 0
+            raw_rows.extend((red, green, blue, pixel_alpha))
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    compressed = zlib.compress(bytes(raw_rows), level=6)
+    output_path.write_bytes(
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", compressed)
+        + png_chunk(b"IEND", b"")
+    )
+
+
+def shape_contains_pixel(shape: ShapeKind, x: int, y: int, width: int, height: int) -> bool:
+    if shape == "rectangle":
+        return True
+
+    radius_x = width / 2
+    radius_y = height / 2
+    center_x = radius_x
+    center_y = radius_y
+    normalized_x = (x + 0.5 - center_x) / radius_x
+    normalized_y = (y + 0.5 - center_y) / radius_y
+    return normalized_x * normalized_x + normalized_y * normalized_y <= 1
+
+
+def png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    checksum = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", checksum)
 
 
 def encoding_args() -> list[str]:
@@ -444,6 +601,34 @@ def encoding_args() -> list[str]:
         "-movflags",
         "+faststart",
     ]
+
+
+def resolve_font_file(font_family: FontFamily) -> Path | None:
+    font_file = FONT_FILES.get(font_family)
+    if font_file and font_file.exists():
+        return font_file
+
+    default_font = FONT_FILES[DEFAULT_FONT_FAMILY]
+    if default_font.exists():
+        return default_font
+
+    for candidate in FONT_FILES.values():
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def parse_hex_color(color: str) -> tuple[int, int, int]:
+    match = re.fullmatch(r"#?([0-9a-fA-F]{6})", color.strip())
+    if not match:
+        raise ValueError("Invalid hex color")
+
+    hex_value = match.group(1)
+    return (
+        int(hex_value[0:2], 16),
+        int(hex_value[2:4], 16),
+        int(hex_value[4:6], 16),
+    )
 
 
 def normalize_drawtext_color(color: str) -> str:
