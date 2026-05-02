@@ -226,6 +226,17 @@ select:disabled {
   gap: 12px;
 }
 
+.corner-radius-controls {
+  display: grid;
+  gap: 10px;
+}
+
+.subsection-label {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 800;
+}
+
 .field .color-input {
   padding: 4px;
 }

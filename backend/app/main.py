@@ -41,6 +41,12 @@ FontFamily = Literal[
 ]
 DEFAULT_FONT_FAMILY: FontFamily = "dejavu_sans"
 ShapeKind = Literal["rectangle", "ellipse"]
+SHAPE_CORNER_RADIUS_FIELD_NAMES = (
+    "corner_radius_top_left",
+    "corner_radius_top_right",
+    "corner_radius_bottom_right",
+    "corner_radius_bottom_left",
+)
 FONT_FILES: dict[str, Path] = {
     "dejavu_sans": DEFAULT_FONT_FILE,
     "dejavu_serif": Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
@@ -93,6 +99,24 @@ class ShapeWatermarkConfig(BaseModel):
     opacity: float = Field(default=1, ge=0, le=1)
     shape: ShapeKind = "rectangle"
     color: str = "#22c55e"
+    corner_radius_top_left: float = Field(default=0, ge=0, le=4096)
+    corner_radius_top_right: float = Field(default=0, ge=0, le=4096)
+    corner_radius_bottom_right: float = Field(default=0, ge=0, le=4096)
+    corner_radius_bottom_left: float = Field(default=0, ge=0, le=4096)
+
+    @model_validator(mode="before")
+    @classmethod
+    def apply_legacy_corner_radius(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or "corner_radius" not in data:
+            return data
+
+        next_data = dict(data)
+        if next_data["corner_radius"] is None:
+            return next_data
+
+        for field_name in SHAPE_CORNER_RADIUS_FIELD_NAMES:
+            next_data.setdefault(field_name, next_data["corner_radius"])
+        return next_data
 
 
 class ProcessVideoRequest(BaseModel):
@@ -555,7 +579,7 @@ def write_shape_png(watermark: ShapeWatermarkConfig, output_path: Path) -> None:
     for y in range(height):
         raw_rows.append(0)
         for x in range(width):
-            pixel_alpha = alpha if shape_contains_pixel(watermark.shape, x, y, width, height) else 0
+            pixel_alpha = alpha if shape_contains_pixel(watermark, x, y, width, height) else 0
             raw_rows.extend((red, green, blue, pixel_alpha))
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
@@ -568,9 +592,9 @@ def write_shape_png(watermark: ShapeWatermarkConfig, output_path: Path) -> None:
     )
 
 
-def shape_contains_pixel(shape: ShapeKind, x: int, y: int, width: int, height: int) -> bool:
-    if shape == "rectangle":
-        return True
+def shape_contains_pixel(watermark: ShapeWatermarkConfig, x: int, y: int, width: int, height: int) -> bool:
+    if watermark.shape == "rectangle":
+        return rounded_rectangle_contains_pixel(watermark, x, y, width, height)
 
     radius_x = width / 2
     radius_y = height / 2
@@ -579,6 +603,68 @@ def shape_contains_pixel(shape: ShapeKind, x: int, y: int, width: int, height: i
     normalized_x = (x + 0.5 - center_x) / radius_x
     normalized_y = (y + 0.5 - center_y) / radius_y
     return normalized_x * normalized_x + normalized_y * normalized_y <= 1
+
+
+def rounded_rectangle_contains_pixel(
+    watermark: ShapeWatermarkConfig,
+    x: int,
+    y: int,
+    width: int,
+    height: int,
+) -> bool:
+    top_left, top_right, bottom_right, bottom_left = rounded_rectangle_corner_radii(
+        watermark,
+        width,
+        height,
+    )
+    pixel_x = x + 0.5
+    pixel_y = y + 0.5
+
+    if top_left and pixel_x < top_left and pixel_y < top_left:
+        return is_inside_circle_quadrant(pixel_x, pixel_y, top_left, top_left, top_left)
+    if top_right and pixel_x > width - top_right and pixel_y < top_right:
+        return is_inside_circle_quadrant(pixel_x, pixel_y, width - top_right, top_right, top_right)
+    if bottom_right and pixel_x > width - bottom_right and pixel_y > height - bottom_right:
+        return is_inside_circle_quadrant(
+            pixel_x,
+            pixel_y,
+            width - bottom_right,
+            height - bottom_right,
+            bottom_right,
+        )
+    if bottom_left and pixel_x < bottom_left and pixel_y > height - bottom_left:
+        return is_inside_circle_quadrant(pixel_x, pixel_y, bottom_left, height - bottom_left, bottom_left)
+    return True
+
+
+def rounded_rectangle_corner_radii(
+    watermark: ShapeWatermarkConfig,
+    width: int,
+    height: int,
+) -> tuple[float, float, float, float]:
+    max_radius = min(width, height) / 2
+    return (
+        clamp_radius(watermark.corner_radius_top_left, max_radius),
+        clamp_radius(watermark.corner_radius_top_right, max_radius),
+        clamp_radius(watermark.corner_radius_bottom_right, max_radius),
+        clamp_radius(watermark.corner_radius_bottom_left, max_radius),
+    )
+
+
+def clamp_radius(value: float, max_radius: float) -> float:
+    return min(max_radius, max(0, value))
+
+
+def is_inside_circle_quadrant(
+    pixel_x: float,
+    pixel_y: float,
+    center_x: float,
+    center_y: float,
+    radius: float,
+) -> bool:
+    delta_x = pixel_x - center_x
+    delta_y = pixel_y - center_y
+    return delta_x * delta_x + delta_y * delta_y <= radius * radius
 
 
 def png_chunk(chunk_type: bytes, data: bytes) -> bytes:

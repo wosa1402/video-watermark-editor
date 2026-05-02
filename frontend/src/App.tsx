@@ -50,10 +50,22 @@ type FontFamily = (typeof FONT_OPTIONS)[number]["value"];
 type ShapeKind = "rectangle" | "ellipse";
 type JobStatus = "queued" | "processing" | "completed" | "failed";
 type WatermarkSelection = "text" | "image" | "shape" | null;
+type ShapeCornerRadiusKey =
+  | "cornerRadiusTopLeft"
+  | "cornerRadiusTopRight"
+  | "cornerRadiusBottomRight"
+  | "cornerRadiusBottomLeft";
 
 const MIN_TEXT_WIDTH = 40;
 const MIN_FONT_SIZE = 8;
 const MIN_WATERMARK_SIZE = 12;
+
+const SHAPE_CORNER_RADIUS_FIELDS: Array<{ key: ShapeCornerRadiusKey; label: string }> = [
+  { key: "cornerRadiusTopLeft", label: "左上" },
+  { key: "cornerRadiusTopRight", label: "右上" },
+  { key: "cornerRadiusBottomRight", label: "右下" },
+  { key: "cornerRadiusBottomLeft", label: "左下" },
+];
 
 interface UploadVideoResponse {
   video_id: string;
@@ -108,6 +120,10 @@ interface ShapeWatermarkState {
   height: number;
   opacity: number;
   color: string;
+  cornerRadiusTopLeft: number;
+  cornerRadiusTopRight: number;
+  cornerRadiusBottomRight: number;
+  cornerRadiusBottomLeft: number;
 }
 
 const initialTextWatermark: TextWatermarkState = {
@@ -140,6 +156,10 @@ const initialShapeWatermark: ShapeWatermarkState = {
   height: 120,
   opacity: 0.5,
   color: "#22c55e",
+  cornerRadiusTopLeft: 0,
+  cornerRadiusTopRight: 0,
+  cornerRadiusBottomRight: 0,
+  cornerRadiusBottomLeft: 0,
 };
 
 function App() {
@@ -182,6 +202,8 @@ function App() {
     canShowImageWatermark && imageWatermark.width >= 1 && imageWatermark.height >= 1;
   const hasShapeWatermark = shapeWatermark.enabled && shapeWatermark.width >= 1 && shapeWatermark.height >= 1;
   const canProcess = Boolean(video) && (hasTextWatermark || hasImageWatermark || hasShapeWatermark);
+  const maxShapeCornerRadius = getMaxShapeCornerRadius(shapeWatermark.width, shapeWatermark.height);
+  const uniformShapeCornerRadius = getUniformShapeCornerRadius(shapeWatermark);
 
   useEffect(() => {
     if (!editorRef.current) {
@@ -314,8 +336,27 @@ function App() {
   }, []);
 
   const updateShapeWatermark = useCallback((updates: Partial<ShapeWatermarkState>) => {
-    setShapeWatermark((current) => ({ ...current, ...updates }));
+    setShapeWatermark((current) => normalizeShapeWatermark({ ...current, ...updates }));
   }, []);
+
+  const updateShapeCornerRadius = useCallback(
+    (key: ShapeCornerRadiusKey, value: number) => {
+      updateShapeWatermark({ [key]: value } as Partial<ShapeWatermarkState>);
+    },
+    [updateShapeWatermark],
+  );
+
+  const updateAllShapeCornerRadii = useCallback(
+    (value: number) => {
+      updateShapeWatermark({
+        cornerRadiusTopLeft: value,
+        cornerRadiusTopRight: value,
+        cornerRadiusBottomRight: value,
+        cornerRadiusBottomLeft: value,
+      });
+    },
+    [updateShapeWatermark],
+  );
 
   const handleStagePointerDown = useCallback((event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
     if (event.target === event.target.getStage()) {
@@ -550,6 +591,10 @@ function App() {
                   opacity: shapeWatermark.opacity,
                   shape: shapeWatermark.shape,
                   color: shapeWatermark.color,
+                  corner_radius_top_left: Math.round(shapeWatermark.cornerRadiusTopLeft),
+                  corner_radius_top_right: Math.round(shapeWatermark.cornerRadiusTopRight),
+                  corner_radius_bottom_right: Math.round(shapeWatermark.cornerRadiusBottomRight),
+                  corner_radius_bottom_left: Math.round(shapeWatermark.cornerRadiusBottomLeft),
                 }
               : null,
           }),
@@ -865,6 +910,38 @@ function App() {
                 />
               </label>
             </div>
+            {shapeWatermark.shape === "rectangle" ? (
+              <div className="corner-radius-controls">
+                <span className="subsection-label">圆角半径，最大 {maxShapeCornerRadius}</span>
+                <label className="field">
+                  <span>全部</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={maxShapeCornerRadius}
+                    value={uniformShapeCornerRadius ?? ""}
+                    placeholder="混合"
+                    onChange={(event) => updateAllShapeCornerRadii(Number(event.target.value))}
+                    disabled={!shapeWatermark.enabled}
+                  />
+                </label>
+                <div className="field-grid">
+                  {SHAPE_CORNER_RADIUS_FIELDS.map((field) => (
+                    <label className="field" key={field.key}>
+                      <span>{field.label}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={maxShapeCornerRadius}
+                        value={Math.round(shapeWatermark[field.key])}
+                        onChange={(event) => updateShapeCornerRadius(field.key, Number(event.target.value))}
+                        disabled={!shapeWatermark.enabled}
+                      />
+                    </label>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </section>
 
           <section className="control-section">
@@ -948,6 +1025,7 @@ function App() {
                       y={shapeWatermark.y}
                       width={shapeWatermark.width}
                       height={shapeWatermark.height}
+                      cornerRadius={getShapeCornerRadii(shapeWatermark)}
                       fill={shapeWatermark.color}
                       opacity={shapeWatermark.opacity}
                       draggable
@@ -1031,6 +1109,46 @@ function App() {
 
 function getFontCssFamily(fontFamily: FontFamily) {
   return FONT_OPTIONS.find((font) => font.value === fontFamily)?.cssFamily ?? FONT_OPTIONS[0].cssFamily;
+}
+
+function normalizeShapeWatermark(watermark: ShapeWatermarkState): ShapeWatermarkState {
+  const maxRadius = getMaxShapeCornerRadius(watermark.width, watermark.height);
+  return {
+    ...watermark,
+    cornerRadiusTopLeft: clampCornerRadius(watermark.cornerRadiusTopLeft, maxRadius),
+    cornerRadiusTopRight: clampCornerRadius(watermark.cornerRadiusTopRight, maxRadius),
+    cornerRadiusBottomRight: clampCornerRadius(watermark.cornerRadiusBottomRight, maxRadius),
+    cornerRadiusBottomLeft: clampCornerRadius(watermark.cornerRadiusBottomLeft, maxRadius),
+  };
+}
+
+function getMaxShapeCornerRadius(width: number, height: number) {
+  const safeWidth = Number.isFinite(width) ? Math.max(0, width) : 0;
+  const safeHeight = Number.isFinite(height) ? Math.max(0, height) : 0;
+  return Math.floor(Math.min(safeWidth, safeHeight) / 2);
+}
+
+function clampCornerRadius(value: number, maxRadius: number) {
+  const safeValue = Number.isFinite(value) ? value : 0;
+  return Math.min(maxRadius, Math.max(0, safeValue));
+}
+
+function getShapeCornerRadii(watermark: ShapeWatermarkState): [number, number, number, number] {
+  const normalizedWatermark = normalizeShapeWatermark(watermark);
+  return [
+    normalizedWatermark.cornerRadiusTopLeft,
+    normalizedWatermark.cornerRadiusTopRight,
+    normalizedWatermark.cornerRadiusBottomRight,
+    normalizedWatermark.cornerRadiusBottomLeft,
+  ];
+}
+
+function getUniformShapeCornerRadius(watermark: ShapeWatermarkState): number | null {
+  const [topLeft, topRight, bottomRight, bottomLeft] = getShapeCornerRadii(watermark).map(Math.round);
+  if (topLeft === topRight && topRight === bottomRight && bottomRight === bottomLeft) {
+    return topLeft;
+  }
+  return null;
 }
 
 function useHtmlImage(src?: string) {
