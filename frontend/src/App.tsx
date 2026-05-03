@@ -1,6 +1,15 @@
 import { Download, Image as ImageIcon, Loader2, Play, RotateCcw, Upload, ZoomIn, ZoomOut } from "lucide-react";
 import type Konva from "konva";
-import { ChangeEvent, WheelEvent as ReactWheelEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChangeEvent,
+  DragEvent as ReactDragEvent,
+  WheelEvent as ReactWheelEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Ellipse as KonvaEllipse,
   Image as KonvaImage,
@@ -50,6 +59,7 @@ type FontFamily = (typeof FONT_OPTIONS)[number]["value"];
 type ShapeKind = "rectangle" | "ellipse";
 type JobStatus = "queued" | "processing" | "completed" | "failed";
 type WatermarkSelection = "text" | "image" | "shape" | null;
+type UploadDropTarget = "video" | "image";
 type ShapeCornerRadiusKey =
   | "cornerRadiusTopLeft"
   | "cornerRadiusTopRight"
@@ -65,6 +75,7 @@ const PREVIEW_ZOOM_STEP = 10;
 const DEFAULT_PREVIEW_ZOOM_PERCENT = 100;
 const WHEEL_ZOOM_PERCENT_PER_PIXEL = 0.2;
 const MAX_WHEEL_ZOOM_DELTA_PERCENT = 30;
+const VIDEO_FILE_EXTENSIONS = [".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"];
 
 const SHAPE_CORNER_RADIUS_FIELDS: Array<{ key: ShapeCornerRadiusKey; label: string }> = [
   { key: "cornerRadiusTopLeft", label: "左上" },
@@ -180,9 +191,11 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [canvasWidth, setCanvasWidth] = useState(720);
   const [previewZoomPercent, setPreviewZoomPercent] = useState(DEFAULT_PREVIEW_ZOOM_PERCENT);
+  const [dragUploadTarget, setDragUploadTarget] = useState<UploadDropTarget | null>(null);
   const [selectedWatermark, setSelectedWatermark] = useState<WatermarkSelection>("text");
 
   const editorRef = useRef<HTMLDivElement | null>(null);
+  const dragDepthRef = useRef(0);
   const textRef = useRef<Konva.Text | null>(null);
   const imageRef = useRef<Konva.Image | null>(null);
   const shapeRectRef = useRef<Konva.Rect | null>(null);
@@ -432,6 +445,64 @@ function App() {
     [previewImage, previewZoomPercent],
   );
 
+  const handleUploadDragEnter = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) {
+      return;
+    }
+
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragUploadTarget(getDataTransferUploadTarget(event.dataTransfer));
+  }, []);
+
+  const handleUploadDragOver = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) {
+      return;
+    }
+
+    event.preventDefault();
+    const nextTarget = getDataTransferUploadTarget(event.dataTransfer);
+    event.dataTransfer.dropEffect = "copy";
+    setDragUploadTarget(nextTarget);
+  }, []);
+
+  const handleUploadDragLeave = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(event.dataTransfer)) {
+      return;
+    }
+
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragUploadTarget(null);
+    }
+  }, []);
+
+  const handleUploadDrop = useCallback(
+    async (event: ReactDragEvent<HTMLDivElement>) => {
+      if (!hasDraggedFiles(event.dataTransfer)) {
+        return;
+      }
+
+      event.preventDefault();
+      dragDepthRef.current = 0;
+      setDragUploadTarget(null);
+
+      const uploadFile = getDroppedUploadFile(event.dataTransfer.files);
+      if (!uploadFile) {
+        setError("请拖入视频文件或 PNG 水印文件");
+        return;
+      }
+
+      if (uploadFile.target === "video") {
+        await uploadVideoFile(uploadFile.file);
+        return;
+      }
+
+      await uploadWatermarkImageFile(uploadFile.file);
+    },
+    [isUploadingImage, isUploadingVideo],
+  );
+
   const handleTextDragEnd = useCallback(
     (event: Konva.KonvaEventObject<DragEvent>) => {
       setSelectedWatermark("text");
@@ -552,9 +623,8 @@ function App() {
     });
   }, [shapeWatermark.height, shapeWatermark.width, updateShapeWatermark]);
 
-  async function handleVideoUpload(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (!file) {
+  async function uploadVideoFile(file: File) {
+    if (isUploadingVideo) {
       return;
     }
 
@@ -575,13 +645,24 @@ function App() {
       setError(getErrorMessage(requestError));
     } finally {
       setIsUploadingVideo(false);
+    }
+  }
+
+  async function handleVideoUpload(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+
+    try {
+      await uploadVideoFile(file);
+    } finally {
       event.target.value = "";
     }
   }
 
-  async function handleImageUpload(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
-    if (!file) {
+  async function uploadWatermarkImageFile(file: File) {
+    if (isUploadingImage) {
       return;
     }
 
@@ -608,6 +689,18 @@ function App() {
       setError(getErrorMessage(requestError));
     } finally {
       setIsUploadingImage(false);
+    }
+  }
+
+  async function handleImageUpload(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+
+    try {
+      await uploadWatermarkImageFile(file);
+    } finally {
       event.target.value = "";
     }
   }
@@ -681,13 +774,19 @@ function App() {
   }
 
   return (
-    <div className="app-shell">
+    <div
+      className={`app-shell${dragUploadTarget ? ` is-dragging-${dragUploadTarget}` : ""}`}
+      onDragEnter={handleUploadDragEnter}
+      onDragOver={handleUploadDragOver}
+      onDragLeave={handleUploadDragLeave}
+      onDrop={handleUploadDrop}
+    >
       <header className="topbar">
         <div>
           <h1>视频水印编辑器</h1>
           <p>上传视频，基于首帧预览调整文字、图片和形状水印，再由 FFmpeg 生成可下载成片。</p>
         </div>
-        <label className="primary-upload">
+        <label className={`primary-upload${dragUploadTarget === "video" ? " drop-active" : ""}`}>
           <Upload size={18} aria-hidden="true" />
           <span>{isUploadingVideo ? "上传中..." : "上传视频"}</span>
           <input type="file" accept="video/*" onChange={handleVideoUpload} disabled={isUploadingVideo} />
@@ -821,7 +920,7 @@ function App() {
                 <span>启用</span>
               </label>
             </div>
-            <label className="secondary-upload">
+            <label className={`secondary-upload${dragUploadTarget === "image" ? " drop-active" : ""}`}>
               <ImageIcon size={17} aria-hidden="true" />
               <span>{isUploadingImage ? "上传中..." : "上传 PNG 水印"}</span>
               <input type="file" accept="image/png" onChange={handleImageUpload} disabled={isUploadingImage} />
@@ -1208,7 +1307,7 @@ function App() {
                 </Stage>
               </div>
             ) : (
-              <div className="empty-preview">
+              <div className={`empty-preview${dragUploadTarget === "video" ? " drop-active" : ""}`}>
                 <Upload size={34} aria-hidden="true" />
                 <span>上传视频后显示第一帧预览</span>
               </div>
@@ -1273,6 +1372,53 @@ function getWheelZoomPercent(delta: number, deltaMode: number) {
 
   const zoomDelta = -deltaPixels * WHEEL_ZOOM_PERCENT_PER_PIXEL;
   return Math.max(-MAX_WHEEL_ZOOM_DELTA_PERCENT, Math.min(MAX_WHEEL_ZOOM_DELTA_PERCENT, zoomDelta));
+}
+
+function hasDraggedFiles(dataTransfer: DataTransfer) {
+  return Array.from(dataTransfer.types).includes("Files");
+}
+
+function getDataTransferUploadTarget(dataTransfer: DataTransfer): UploadDropTarget | null {
+  const items = Array.from(dataTransfer.items).filter((item) => item.kind === "file");
+  if (items.some((item) => isVideoMimeType(item.type))) {
+    return "video";
+  }
+  if (items.some((item) => isPngMimeType(item.type))) {
+    return "image";
+  }
+  return null;
+}
+
+function getDroppedUploadFile(fileList: FileList): { target: UploadDropTarget; file: File } | null {
+  const files = Array.from(fileList);
+  const videoFile = files.find(isVideoFile);
+  if (videoFile) {
+    return { target: "video", file: videoFile };
+  }
+
+  const pngFile = files.find(isPngFile);
+  if (pngFile) {
+    return { target: "image", file: pngFile };
+  }
+
+  return null;
+}
+
+function isVideoFile(file: File) {
+  const name = file.name.toLowerCase();
+  return isVideoMimeType(file.type) || VIDEO_FILE_EXTENSIONS.some((extension) => name.endsWith(extension));
+}
+
+function isPngFile(file: File) {
+  return isPngMimeType(file.type) || file.name.toLowerCase().endsWith(".png");
+}
+
+function isVideoMimeType(type: string) {
+  return type.startsWith("video/");
+}
+
+function isPngMimeType(type: string) {
+  return type === "image/png";
 }
 
 function getShapeCornerRadii(watermark: ShapeWatermarkState): [number, number, number, number] {
