@@ -33,44 +33,215 @@ import {
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 
-const FONT_OPTIONS = [
+interface FontOption {
+  value: string;
+  label: string;
+  cssFamily: string;
+  fontUrl: string;
+}
+
+const BUILT_IN_FONT_OPTIONS: readonly FontOption[] = [
+  {
+    value: "metropolis_medium",
+    label: "Metropolis Medium",
+    cssFamily: '"Watermark Metropolis Medium", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/metropolis_medium`,
+  },
+  {
+    value: "metropolis_regular",
+    label: "Metropolis Regular",
+    cssFamily: '"Watermark Metropolis Regular", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/metropolis_regular`,
+  },
+  {
+    value: "metropolis_semibold",
+    label: "Metropolis SemiBold",
+    cssFamily: '"Watermark Metropolis SemiBold", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/metropolis_semibold`,
+  },
+  {
+    value: "metropolis_bold",
+    label: "Metropolis Bold",
+    cssFamily: '"Watermark Metropolis Bold", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/metropolis_bold`,
+  },
   {
     value: "dejavu_sans",
-    label: "DejaVu Sans",
-    cssFamily: "DejaVu Sans, Arial, sans-serif",
+    label: "DejaVu Sans Regular",
+    cssFamily: '"Watermark DejaVu Sans Regular", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/dejavu_sans`,
+  },
+  {
+    value: "dejavu_sans_bold",
+    label: "DejaVu Sans Bold",
+    cssFamily: '"Watermark DejaVu Sans Bold", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/dejavu_sans_bold`,
   },
   {
     value: "dejavu_serif",
-    label: "DejaVu Serif",
-    cssFamily: "DejaVu Serif, Georgia, serif",
+    label: "DejaVu Serif Regular",
+    cssFamily: '"Watermark DejaVu Serif Regular", Georgia, serif',
+    fontUrl: `${API_BASE}/api/fonts/dejavu_serif`,
+  },
+  {
+    value: "dejavu_serif_bold",
+    label: "DejaVu Serif Bold",
+    cssFamily: '"Watermark DejaVu Serif Bold", Georgia, serif',
+    fontUrl: `${API_BASE}/api/fonts/dejavu_serif_bold`,
   },
   {
     value: "dejavu_mono",
-    label: "DejaVu Mono",
-    cssFamily: "DejaVu Sans Mono, Courier New, monospace",
+    label: "DejaVu Mono Regular",
+    cssFamily: '"Watermark DejaVu Mono Regular", "Courier New", monospace',
+    fontUrl: `${API_BASE}/api/fonts/dejavu_mono`,
+  },
+  {
+    value: "dejavu_mono_bold",
+    label: "DejaVu Mono Bold",
+    cssFamily: '"Watermark DejaVu Mono Bold", "Courier New", monospace',
+    fontUrl: `${API_BASE}/api/fonts/dejavu_mono_bold`,
   },
   {
     value: "liberation_sans",
-    label: "Liberation Sans",
-    cssFamily: "Liberation Sans, Arial, sans-serif",
+    label: "Liberation Sans Regular",
+    cssFamily: '"Watermark Liberation Sans Regular", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_sans`,
+  },
+  {
+    value: "liberation_sans_bold",
+    label: "Liberation Sans Bold",
+    cssFamily: '"Watermark Liberation Sans Bold", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_sans_bold`,
+  },
+  {
+    value: "liberation_sans_italic",
+    label: "Liberation Sans Italic",
+    cssFamily: '"Watermark Liberation Sans Italic", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_sans_italic`,
+  },
+  {
+    value: "liberation_sans_bold_italic",
+    label: "Liberation Sans Bold Italic",
+    cssFamily: '"Watermark Liberation Sans Bold Italic", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_sans_bold_italic`,
+  },
+  {
+    value: "liberation_sans_narrow",
+    label: "Liberation Sans Narrow Regular",
+    cssFamily: '"Watermark Liberation Sans Narrow Regular", "Arial Narrow", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_sans_narrow`,
+  },
+  {
+    value: "liberation_sans_narrow_bold",
+    label: "Liberation Sans Narrow Bold",
+    cssFamily: '"Watermark Liberation Sans Narrow Bold", "Arial Narrow", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_sans_narrow_bold`,
+  },
+  {
+    value: "liberation_sans_narrow_italic",
+    label: "Liberation Sans Narrow Italic",
+    cssFamily: '"Watermark Liberation Sans Narrow Italic", "Arial Narrow", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_sans_narrow_italic`,
+  },
+  {
+    value: "liberation_sans_narrow_bold_italic",
+    label: "Liberation Sans Narrow Bold Italic",
+    cssFamily: '"Watermark Liberation Sans Narrow Bold Italic", "Arial Narrow", Arial, sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_sans_narrow_bold_italic`,
   },
   {
     value: "liberation_serif",
-    label: "Liberation Serif",
-    cssFamily: "Liberation Serif, Times New Roman, serif",
+    label: "Liberation Serif Regular",
+    cssFamily: '"Watermark Liberation Serif Regular", "Times New Roman", serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_serif`,
+  },
+  {
+    value: "liberation_serif_bold",
+    label: "Liberation Serif Bold",
+    cssFamily: '"Watermark Liberation Serif Bold", "Times New Roman", serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_serif_bold`,
+  },
+  {
+    value: "liberation_serif_italic",
+    label: "Liberation Serif Italic",
+    cssFamily: '"Watermark Liberation Serif Italic", "Times New Roman", serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_serif_italic`,
+  },
+  {
+    value: "liberation_serif_bold_italic",
+    label: "Liberation Serif Bold Italic",
+    cssFamily: '"Watermark Liberation Serif Bold Italic", "Times New Roman", serif',
+    fontUrl: `${API_BASE}/api/fonts/liberation_serif_bold_italic`,
+  },
+  {
+    value: "liberation_mono",
+    label: "Liberation Mono Regular",
+    cssFamily: '"Watermark Liberation Mono Regular", "Courier New", monospace',
+    fontUrl: `${API_BASE}/api/fonts/liberation_mono`,
+  },
+  {
+    value: "liberation_mono_bold",
+    label: "Liberation Mono Bold",
+    cssFamily: '"Watermark Liberation Mono Bold", "Courier New", monospace',
+    fontUrl: `${API_BASE}/api/fonts/liberation_mono_bold`,
+  },
+  {
+    value: "liberation_mono_italic",
+    label: "Liberation Mono Italic",
+    cssFamily: '"Watermark Liberation Mono Italic", "Courier New", monospace',
+    fontUrl: `${API_BASE}/api/fonts/liberation_mono_italic`,
+  },
+  {
+    value: "liberation_mono_bold_italic",
+    label: "Liberation Mono Bold Italic",
+    cssFamily: '"Watermark Liberation Mono Bold Italic", "Courier New", monospace',
+    fontUrl: `${API_BASE}/api/fonts/liberation_mono_bold_italic`,
+  },
+  {
+    value: "noto_sans_cjk",
+    label: "Noto Sans CJK Regular",
+    cssFamily: '"Watermark Noto Sans CJK Regular", "Microsoft YaHei", "PingFang SC", sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/noto_sans_cjk`,
+  },
+  {
+    value: "noto_sans_cjk_bold",
+    label: "Noto Sans CJK Bold",
+    cssFamily: '"Watermark Noto Sans CJK Bold", "Microsoft YaHei", "PingFang SC", sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/noto_sans_cjk_bold`,
+  },
+  {
+    value: "noto_serif_cjk",
+    label: "Noto Serif CJK Regular",
+    cssFamily: '"Watermark Noto Serif CJK Regular", "Songti SC", SimSun, serif',
+    fontUrl: `${API_BASE}/api/fonts/noto_serif_cjk`,
+  },
+  {
+    value: "noto_serif_cjk_bold",
+    label: "Noto Serif CJK Bold",
+    cssFamily: '"Watermark Noto Serif CJK Bold", "Songti SC", SimSun, serif',
+    fontUrl: `${API_BASE}/api/fonts/noto_serif_cjk_bold`,
   },
   {
     value: "wqy_microhei",
     label: "文泉驿微米黑",
-    cssFamily: "WenQuanYi Micro Hei, Microsoft YaHei, PingFang SC, sans-serif",
+    cssFamily: '"Watermark WenQuanYi Micro Hei", "Microsoft YaHei", "PingFang SC", sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/wqy_microhei`,
+  },
+  {
+    value: "wqy_zenhei",
+    label: "文泉驿正黑",
+    cssFamily: '"Watermark WenQuanYi Zen Hei", "Microsoft YaHei", "PingFang SC", sans-serif',
+    fontUrl: `${API_BASE}/api/fonts/wqy_zenhei`,
   },
 ] as const;
 
-type FontFamily = (typeof FONT_OPTIONS)[number]["value"];
+type FontFamily = string;
 type ShapeKind = "rectangle" | "ellipse";
 type JobStatus = "queued" | "processing" | "completed" | "failed";
 type WatermarkSelection = "text" | "image" | "shape" | null;
 type UploadDropTarget = "video" | "image";
+const fontFaceLoadPromises = new Map<string, Promise<void>>();
+
 interface PreviewZoomAnchor {
   pointerFrameX: number;
   pointerFrameY: number;
@@ -128,6 +299,13 @@ interface UploadWatermarkImageResponse {
   image_url: string;
 }
 
+interface UploadWatermarkFontResponse {
+  font_asset_id: string;
+  filename: string;
+  font_family: string;
+  font_url: string;
+}
+
 interface JobResponse {
   job_id: string;
   video_id: string;
@@ -183,7 +361,7 @@ const initialTextWatermark: TextWatermarkState = {
   opacity: 0.85,
   text: "Watermark",
   fontSize: 48,
-  fontFamily: "dejavu_sans",
+  fontFamily: "metropolis_medium",
   color: "#ffffff",
 };
 
@@ -216,9 +394,11 @@ function App() {
   const [textWatermark, setTextWatermark] = useState<TextWatermarkState>(initialTextWatermark);
   const [imageWatermark, setImageWatermark] = useState<ImageWatermarkState>(initialImageWatermark);
   const [shapeWatermark, setShapeWatermark] = useState<ShapeWatermarkState>(initialShapeWatermark);
+  const [customFontOptions, setCustomFontOptions] = useState<FontOption[]>([]);
   const [job, setJob] = useState<JobResponse | null>(null);
   const [isUploadingVideo, setIsUploadingVideo] = useState(false);
   const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [isUploadingFont, setIsUploadingFont] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isUpdatingPreviewFrame, setIsUpdatingPreviewFrame] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -242,6 +422,12 @@ function App() {
   const shapeEllipseRef = useRef<Konva.Ellipse | null>(null);
   const transformerRef = useRef<Konva.Transformer | null>(null);
   const previewFrameRequestRef = useRef(0);
+  const fontOptions = useMemo(() => [...BUILT_IN_FONT_OPTIONS, ...customFontOptions], [customFontOptions]);
+  const selectedFontOption = useMemo(
+    () => fontOptions.find((font) => font.value === textWatermark.fontFamily) ?? BUILT_IN_FONT_OPTIONS[0],
+    [fontOptions, textWatermark.fontFamily],
+  );
+  const fontLoadVersion = useWatermarkFontFace(selectedFontOption);
 
   const previewUrl = video ? toAbsoluteUrl(video.preview_url) : undefined;
   const [previewImage, previewSize] = useHtmlImage(previewUrl);
@@ -296,6 +482,10 @@ function App() {
   useEffect(() => {
     previewImageRef.current = previewImage;
   }, [previewImage]);
+
+  useEffect(() => {
+    textRef.current?.getLayer()?.batchDraw();
+  }, [fontLoadVersion, textWatermark.fontFamily]);
 
   useEffect(() => {
     previewZoomPercentRef.current = previewZoomPercent;
@@ -972,6 +1162,57 @@ function App() {
     }
   }
 
+  async function uploadWatermarkFontFile(file: File) {
+    if (isUploadingFont) {
+      return;
+    }
+
+    setIsUploadingFont(true);
+    setError(null);
+
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const uploaded = await requestJson<UploadWatermarkFontResponse>(`${API_BASE}/api/watermarks/fonts`, {
+        method: "POST",
+        body: formData,
+      });
+      const customFontOption: FontOption = {
+        value: uploaded.font_family,
+        label: `自定义：${uploaded.filename}`,
+        cssFamily: `"Watermark Custom ${uploaded.font_asset_id}", Arial, sans-serif`,
+        fontUrl: toAbsoluteUrl(uploaded.font_url),
+      };
+
+      setCustomFontOptions((current) => [
+        ...current.filter((font) => font.value !== customFontOption.value),
+        customFontOption,
+      ]);
+      updateTextWatermark({
+        enabled: true,
+        fontFamily: customFontOption.value,
+      });
+      setSelectedWatermark("text");
+    } catch (requestError) {
+      setError(getErrorMessage(requestError));
+    } finally {
+      setIsUploadingFont(false);
+    }
+  }
+
+  async function handleFontUpload(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    if (!file) {
+      return;
+    }
+
+    try {
+      await uploadWatermarkFontFile(file);
+    } finally {
+      event.target.value = "";
+    }
+  }
+
   async function handleProcessVideo() {
     if (!video || !canProcess) {
       return;
@@ -1095,12 +1336,24 @@ function App() {
                 onChange={(event) => updateTextWatermark({ fontFamily: event.target.value as FontFamily })}
                 disabled={!textWatermark.enabled}
               >
-                {FONT_OPTIONS.map((font) => (
+                {fontOptions.map((font) => (
                   <option key={font.value} value={font.value}>
                     {font.label}
                   </option>
                 ))}
               </select>
+            </label>
+            <label
+              className={`secondary-upload font-upload${!textWatermark.enabled || isUploadingFont ? " disabled" : ""}`}
+            >
+              <Upload size={16} aria-hidden="true" />
+              <span>{isUploadingFont ? "上传中..." : "上传字体文件"}</span>
+              <input
+                type="file"
+                accept=".ttf,.otf,.ttc,font/ttf,font/otf"
+                onChange={handleFontUpload}
+                disabled={!textWatermark.enabled || isUploadingFont}
+              />
             </label>
             <div className="field-grid">
               <label className="field">
@@ -1625,7 +1878,7 @@ function App() {
                         width={textWatermark.width}
                         text={textWatermark.text || "Watermark"}
                         fontSize={textWatermark.fontSize}
-                        fontFamily={getFontCssFamily(textWatermark.fontFamily)}
+                        fontFamily={getFontCssFamily(textWatermark.fontFamily, fontOptions)}
                         fill={textWatermark.color}
                         opacity={textWatermark.opacity}
                         draggable
@@ -1675,8 +1928,60 @@ function App() {
   );
 }
 
-function getFontCssFamily(fontFamily: FontFamily) {
-  return FONT_OPTIONS.find((font) => font.value === fontFamily)?.cssFamily ?? FONT_OPTIONS[0].cssFamily;
+function useWatermarkFontFace(fontOption: FontOption | undefined) {
+  const [fontLoadVersion, setFontLoadVersion] = useState(0);
+
+  useEffect(() => {
+    if (!fontOption || typeof FontFace === "undefined" || !document.fonts) {
+      return;
+    }
+
+    let isMounted = true;
+
+    loadWatermarkFontFace(fontOption).finally(() => {
+      if (isMounted) {
+        setFontLoadVersion((current) => current + 1);
+      }
+    });
+
+    return () => {
+      isMounted = false;
+    };
+  }, [fontOption]);
+
+  return fontLoadVersion;
+}
+
+function loadWatermarkFontFace(font: FontOption) {
+  const fontFaceFamily = getPrimaryCssFontFamily(font.cssFamily);
+  const fontFaceKey = `${fontFaceFamily}|${font.fontUrl}`;
+  const existingPromise = fontFaceLoadPromises.get(fontFaceKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const fontFace = new FontFace(fontFaceFamily, `url("${font.fontUrl}")`);
+  const loadPromise = fontFace
+    .load()
+    .then((loadedFontFace) => {
+      document.fonts.add(loadedFontFace);
+    })
+    .catch((error: unknown) => {
+      fontFaceLoadPromises.delete(fontFaceKey);
+      throw error;
+    });
+
+  fontFaceLoadPromises.set(fontFaceKey, loadPromise);
+  return loadPromise;
+}
+
+function getPrimaryCssFontFamily(cssFamily: string) {
+  const quotedFamily = cssFamily.match(/^"([^"]+)"/)?.[1];
+  return quotedFamily ?? cssFamily.split(",")[0].trim();
+}
+
+function getFontCssFamily(fontFamily: FontFamily, fontOptions: readonly FontOption[]) {
+  return fontOptions.find((font) => font.value === fontFamily)?.cssFamily ?? BUILT_IN_FONT_OPTIONS[0].cssFamily;
 }
 
 function normalizeTextWatermark(

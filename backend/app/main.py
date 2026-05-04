@@ -24,24 +24,21 @@ STORAGE_DIR = BASE_DIR / "storage"
 UPLOAD_DIR = STORAGE_DIR / "uploads"
 PREVIEW_DIR = STORAGE_DIR / "previews"
 WATERMARK_DIR = STORAGE_DIR / "watermarks"
+FONT_DIR = STORAGE_DIR / "fonts"
 OUTPUT_DIR = STORAGE_DIR / "outputs"
 TMP_DIR = STORAGE_DIR / "tmp"
+ASSET_FONT_DIR = BASE_DIR / "assets" / "fonts"
 
-for directory in (UPLOAD_DIR, PREVIEW_DIR, WATERMARK_DIR, OUTPUT_DIR, TMP_DIR):
+for directory in (UPLOAD_DIR, PREVIEW_DIR, WATERMARK_DIR, FONT_DIR, OUTPUT_DIR, TMP_DIR):
     directory.mkdir(parents=True, exist_ok=True)
 
 VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"}
 IMAGE_SUFFIXES = {".png"}
+FONT_SUFFIXES = {".ttf", ".otf", ".ttc"}
+CUSTOM_FONT_PREFIX = "custom:"
 DEFAULT_FONT_FILE = Path(os.getenv("WATERMARK_FONT_FILE", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"))
-FontFamily = Literal[
-    "dejavu_sans",
-    "dejavu_serif",
-    "dejavu_mono",
-    "liberation_sans",
-    "liberation_serif",
-    "wqy_microhei",
-]
-DEFAULT_FONT_FAMILY: FontFamily = "dejavu_sans"
+FontFamily = str
+DEFAULT_FONT_FAMILY: FontFamily = "metropolis_medium"
 ShapeKind = Literal["rectangle", "ellipse"]
 SHAPE_CORNER_RADIUS_FIELD_NAMES = (
     "corner_radius_top_left",
@@ -50,12 +47,40 @@ SHAPE_CORNER_RADIUS_FIELD_NAMES = (
     "corner_radius_bottom_left",
 )
 FONT_FILES: dict[str, Path] = {
+    "metropolis_regular": ASSET_FONT_DIR / "metropolis" / "Metropolis-Regular.otf",
+    "metropolis_medium": ASSET_FONT_DIR / "metropolis" / "Metropolis-Medium.otf",
+    "metropolis_semibold": ASSET_FONT_DIR / "metropolis" / "Metropolis-SemiBold.otf",
+    "metropolis_bold": ASSET_FONT_DIR / "metropolis" / "Metropolis-Bold.otf",
     "dejavu_sans": DEFAULT_FONT_FILE,
+    "dejavu_sans_bold": Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
     "dejavu_serif": Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"),
+    "dejavu_serif_bold": Path("/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf"),
     "dejavu_mono": Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+    "dejavu_mono_bold": Path("/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf"),
     "liberation_sans": Path("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"),
+    "liberation_sans_bold": Path("/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
+    "liberation_sans_italic": Path("/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf"),
+    "liberation_sans_bold_italic": Path("/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf"),
+    "liberation_sans_narrow": Path("/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Regular.ttf"),
+    "liberation_sans_narrow_bold": Path("/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Bold.ttf"),
+    "liberation_sans_narrow_italic": Path("/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Italic.ttf"),
+    "liberation_sans_narrow_bold_italic": Path(
+        "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-BoldItalic.ttf"
+    ),
     "liberation_serif": Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf"),
+    "liberation_serif_bold": Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf"),
+    "liberation_serif_italic": Path("/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf"),
+    "liberation_serif_bold_italic": Path("/usr/share/fonts/truetype/liberation/LiberationSerif-BoldItalic.ttf"),
+    "liberation_mono": Path("/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf"),
+    "liberation_mono_bold": Path("/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf"),
+    "liberation_mono_italic": Path("/usr/share/fonts/truetype/liberation/LiberationMono-Italic.ttf"),
+    "liberation_mono_bold_italic": Path("/usr/share/fonts/truetype/liberation/LiberationMono-BoldItalic.ttf"),
+    "noto_sans_cjk": Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+    "noto_sans_cjk_bold": Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+    "noto_serif_cjk": Path("/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc"),
+    "noto_serif_cjk_bold": Path("/usr/share/fonts/opentype/noto/NotoSerifCJK-Bold.ttc"),
     "wqy_microhei": Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"),
+    "wqy_zenhei": Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
 }
 
 jobs: dict[str, dict[str, Any]] = {}
@@ -94,6 +119,13 @@ class UploadWatermarkImageResponse(BaseModel):
     image_asset_id: str
     filename: str
     image_url: str
+
+
+class UploadWatermarkFontResponse(BaseModel):
+    font_asset_id: str
+    filename: str
+    font_family: str
+    font_url: str
 
 
 class TextWatermarkConfig(BaseModel):
@@ -176,7 +208,7 @@ cors_origins = [
     origin.strip()
     for origin in os.getenv(
         "CORS_ORIGINS",
-        "http://localhost:5173,http://127.0.0.1:5173",
+        "http://localhost:5173,http://127.0.0.1:5173,http://localhost:5174,http://127.0.0.1:5174",
     ).split(",")
     if origin.strip()
 ]
@@ -260,6 +292,37 @@ async def upload_watermark_image(file: UploadFile = File(...)) -> UploadWatermar
         image_asset_id=image_asset_id,
         filename=file.filename or stored_name,
         image_url=f"/media/watermarks/{stored_path.name}",
+    )
+
+
+@app.get("/api/fonts/{font_family}")
+def get_builtin_font(font_family: str) -> FileResponse:
+    font_file = FONT_FILES.get(font_family)
+    if not font_file or not font_file.exists():
+        raise HTTPException(status_code=404, detail="Font not found")
+
+    return FileResponse(
+        font_file,
+        media_type=font_media_type(font_file),
+        headers={"Cache-Control": "public, max-age=604800"},
+    )
+
+
+@app.post("/api/watermarks/fonts", response_model=UploadWatermarkFontResponse)
+async def upload_watermark_font(file: UploadFile = File(...)) -> UploadWatermarkFontResponse:
+    suffix = validate_suffix(file.filename, FONT_SUFFIXES, "Only TTF, OTF, or TTC font files are supported")
+    font_asset_id = uuid.uuid4().hex
+    stored_name = f"{font_asset_id}{suffix}"
+    stored_path = FONT_DIR / stored_name
+
+    with stored_path.open("wb") as output:
+        shutil.copyfileobj(file.file, output)
+
+    return UploadWatermarkFontResponse(
+        font_asset_id=font_asset_id,
+        filename=file.filename or stored_name,
+        font_family=f"{CUSTOM_FONT_PREFIX}{font_asset_id}",
+        font_url=f"/media/fonts/{stored_path.name}",
     )
 
 
@@ -504,6 +567,8 @@ def validate_text_watermark(watermark: TextWatermarkConfig | None) -> None:
         return
     if not watermark.text.strip():
         raise HTTPException(status_code=400, detail="Text watermark requires text")
+    if not is_known_font_family(watermark.font_family):
+        raise HTTPException(status_code=400, detail="Unknown or unavailable font family")
 
 
 def validate_image_watermark(watermark: ImageWatermarkConfig | None) -> None:
@@ -873,10 +938,20 @@ def encoding_args() -> list[str]:
     ]
 
 
-def resolve_font_file(font_family: FontFamily) -> Path | None:
+def is_known_font_family(font_family: str) -> bool:
+    if font_family in FONT_FILES:
+        return FONT_FILES[font_family].exists()
+    return resolve_custom_font_file(font_family) is not None
+
+
+def resolve_font_file(font_family: str) -> Path | None:
     font_file = FONT_FILES.get(font_family)
     if font_file and font_file.exists():
         return font_file
+
+    custom_font_file = resolve_custom_font_file(font_family)
+    if custom_font_file:
+        return custom_font_file
 
     default_font = FONT_FILES[DEFAULT_FONT_FAMILY]
     if default_font.exists():
@@ -886,6 +961,31 @@ def resolve_font_file(font_family: FontFamily) -> Path | None:
         if candidate.exists():
             return candidate
     return None
+
+
+def resolve_custom_font_file(font_family: str) -> Path | None:
+    if not font_family.startswith(CUSTOM_FONT_PREFIX):
+        return None
+
+    font_asset_id = font_family.removeprefix(CUSTOM_FONT_PREFIX)
+    if not re.fullmatch(r"[0-9a-f]{32}", font_asset_id):
+        return None
+
+    for suffix in sorted(FONT_SUFFIXES):
+        candidate = FONT_DIR / f"{font_asset_id}{suffix}"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def font_media_type(font_file: Path) -> str:
+    if font_file.suffix.lower() == ".ttf":
+        return "font/ttf"
+    if font_file.suffix.lower() == ".otf":
+        return "font/otf"
+    if font_file.suffix.lower() == ".ttc":
+        return "font/collection"
+    return "application/octet-stream"
 
 
 def parse_hex_color(color: str) -> tuple[int, int, int]:

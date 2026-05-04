@@ -12,6 +12,7 @@ frontend/dist/
 backend/storage/uploads/
 backend/storage/previews/
 backend/storage/watermarks/
+backend/storage/fonts/
 backend/storage/outputs/
 backend/storage/tmp/
 
