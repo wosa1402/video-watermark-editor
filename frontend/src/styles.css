@@ -146,6 +146,14 @@ select:disabled {
   margin-bottom: 0;
 }
 
+.watermark-tabs-section {
+  padding-bottom: 14px;
+}
+
+.watermark-tabs {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .section-heading {
   display: flex;
   align-items: center;

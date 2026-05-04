@@ -239,6 +239,7 @@ type FontFamily = string;
 type ShapeKind = "rectangle" | "ellipse";
 type JobStatus = "queued" | "processing" | "completed" | "failed";
 type WatermarkSelection = "text" | "image" | "shape" | null;
+type ControlTab = Exclude<WatermarkSelection, null>;
 type UploadDropTarget = "video" | "image";
 const fontFaceLoadPromises = new Map<string, Promise<void>>();
 
@@ -411,6 +412,7 @@ function App() {
   const [previewTimeSeconds, setPreviewTimeSeconds] = useState(0);
   const [dragUploadTarget, setDragUploadTarget] = useState<UploadDropTarget | null>(null);
   const [selectedWatermark, setSelectedWatermark] = useState<WatermarkSelection>("text");
+  const [activeControlTab, setActiveControlTab] = useState<ControlTab>("text");
 
   const editorRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
@@ -664,6 +666,12 @@ function App() {
       setSelectedWatermark(null);
     }
   }, [canShowImageWatermark, hasShapeWatermark, hasTextWatermark, selectedWatermark]);
+
+  useEffect(() => {
+    if (selectedWatermark) {
+      setActiveControlTab(selectedWatermark);
+    }
+  }, [selectedWatermark]);
 
   useEffect(() => {
     const transformer = transformerRef.current;
@@ -1374,6 +1382,51 @@ function App() {
 
       <div className="workspace">
         <aside className="control-panel">
+          <section className="control-section watermark-tabs-section">
+            <div className="segmented-control watermark-tabs" aria-label="水印类型">
+              <button
+                type="button"
+                className={activeControlTab === "text" ? "active" : ""}
+                aria-pressed={activeControlTab === "text"}
+                onClick={() => {
+                  setActiveControlTab("text");
+                  if (hasTextWatermark) {
+                    setSelectedWatermark("text");
+                  }
+                }}
+              >
+                文字
+              </button>
+              <button
+                type="button"
+                className={activeControlTab === "image" ? "active" : ""}
+                aria-pressed={activeControlTab === "image"}
+                onClick={() => {
+                  setActiveControlTab("image");
+                  if (canShowImageWatermark) {
+                    setSelectedWatermark("image");
+                  }
+                }}
+              >
+                图片
+              </button>
+              <button
+                type="button"
+                className={activeControlTab === "shape" ? "active" : ""}
+                aria-pressed={activeControlTab === "shape"}
+                onClick={() => {
+                  setActiveControlTab("shape");
+                  if (hasShapeWatermark) {
+                    setSelectedWatermark("shape");
+                  }
+                }}
+              >
+                形状
+              </button>
+            </div>
+          </section>
+
+          {activeControlTab === "text" ? (
           <section className="control-section">
             <div className="section-heading">
               <span>文字水印</span>
@@ -1492,7 +1545,9 @@ function App() {
               />
             </label>
           </section>
+          ) : null}
 
+          {activeControlTab === "image" ? (
           <section className="control-section">
             <div className="section-heading">
               <span>图片水印</span>
@@ -1571,7 +1626,9 @@ function App() {
               />
             </label>
           </section>
+          ) : null}
 
+          {activeControlTab === "shape" ? (
           <section className="control-section">
             <div className="section-heading">
               <span>形状水印</span>
@@ -1699,6 +1756,7 @@ function App() {
               </div>
             ) : null}
           </section>
+          ) : null}
 
           <section className="control-section">
             <button className="process-button" type="button" onClick={handleProcessVideo} disabled={!canProcess || isProcessing}>
