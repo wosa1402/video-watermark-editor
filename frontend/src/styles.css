@@ -394,7 +394,7 @@ select:disabled {
 
 .frame-toolbar {
   min-height: 64px;
-  margin-bottom: 14px;
+  margin-top: 14px;
   padding: 12px;
   border: 1px solid var(--border);
   border-radius: 8px;

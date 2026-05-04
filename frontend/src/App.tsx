@@ -1779,92 +1779,6 @@ function App() {
             </div>
           </div>
 
-          {video ? (
-            <div className="frame-toolbar">
-              <div className="frame-timeline">
-                <div className="frame-timeline-header">
-                  <span>
-                    {formatDuration(previewTimeSeconds)} / {formatDuration(previewDurationSeconds)}
-                  </span>
-                  {previewFrameIndex !== null ? (
-                    <strong>
-                      {previewFrameIndex + 1}
-                      {previewFrameCount ? ` / ${previewFrameCount}` : ""}
-                    </strong>
-                  ) : null}
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(0, previewDurationSeconds)}
-                  step={previewFrameStep}
-                  value={clampPreviewTimeSeconds(previewTimeSeconds, previewDurationSeconds)}
-                  onChange={(event) => updatePreviewTimeSeconds(Number(event.target.value))}
-                  disabled={!hasPreviewTimeline}
-                  aria-label="预览帧时间"
-                />
-              </div>
-              <div className="frame-stepper">
-                <button
-                  type="button"
-                  className="icon-button"
-                  onClick={() => nudgePreviewFrame(-1)}
-                  disabled={!canNudgePreviewBackward}
-                  title="上一帧"
-                >
-                  <ChevronLeft size={16} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  className="icon-button"
-                  onClick={() => nudgePreviewFrame(1)}
-                  disabled={!canNudgePreviewForward}
-                  title="下一帧"
-                >
-                  <ChevronRight size={16} aria-hidden="true" />
-                </button>
-              </div>
-              <div className="frame-inputs">
-                <label>
-                  <span>时间</span>
-                  <input
-                    type="number"
-                    min={0}
-                    max={Math.max(0, previewDurationSeconds)}
-                    step={previewFrameStep}
-                    value={formatSecondsInput(previewTimeSeconds)}
-                    onChange={(event) => updatePreviewTimeSeconds(Number(event.target.value))}
-                    disabled={!hasPreviewTimeline}
-                  />
-                </label>
-                <label>
-                  <span>帧号</span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={previewFrameCount ?? undefined}
-                    step={1}
-                    value={previewFrameIndex === null ? "" : previewFrameIndex + 1}
-                    onChange={(event) => updatePreviewFrameNumber(Number(event.target.value))}
-                    disabled={!hasFrameNumberControl}
-                  />
-                </label>
-              </div>
-              <span className="preview-status">
-                {isUpdatingPreviewFrame ? (
-                  <>
-                    <Loader2 className="spin" size={14} aria-hidden="true" />
-                    抽帧中...
-                  </>
-                ) : !hasPreviewTimeline ? (
-                  "缺少时长"
-                ) : (
-                  "已同步"
-                )}
-              </span>
-            </div>
-          ) : null}
-
           <div className="canvas-frame" ref={editorRef}>
             {previewImage ? (
               <div className="stage-scroll-area">
@@ -1992,6 +1906,92 @@ function App() {
               </div>
             )}
           </div>
+
+          {video ? (
+            <div className="frame-toolbar">
+              <div className="frame-timeline">
+                <div className="frame-timeline-header">
+                  <span>
+                    {formatDuration(previewTimeSeconds)} / {formatDuration(previewDurationSeconds)}
+                  </span>
+                  {previewFrameIndex !== null ? (
+                    <strong>
+                      {previewFrameIndex + 1}
+                      {previewFrameCount ? ` / ${previewFrameCount}` : ""}
+                    </strong>
+                  ) : null}
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(0, previewDurationSeconds)}
+                  step={previewFrameStep}
+                  value={clampPreviewTimeSeconds(previewTimeSeconds, previewDurationSeconds)}
+                  onChange={(event) => updatePreviewTimeSeconds(Number(event.target.value))}
+                  disabled={!hasPreviewTimeline}
+                  aria-label="预览帧时间"
+                />
+              </div>
+              <div className="frame-stepper">
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => nudgePreviewFrame(-1)}
+                  disabled={!canNudgePreviewBackward}
+                  title="上一帧"
+                >
+                  <ChevronLeft size={16} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => nudgePreviewFrame(1)}
+                  disabled={!canNudgePreviewForward}
+                  title="下一帧"
+                >
+                  <ChevronRight size={16} aria-hidden="true" />
+                </button>
+              </div>
+              <div className="frame-inputs">
+                <label>
+                  <span>时间</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={Math.max(0, previewDurationSeconds)}
+                    step={previewFrameStep}
+                    value={formatSecondsInput(previewTimeSeconds)}
+                    onChange={(event) => updatePreviewTimeSeconds(Number(event.target.value))}
+                    disabled={!hasPreviewTimeline}
+                  />
+                </label>
+                <label>
+                  <span>帧号</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={previewFrameCount ?? undefined}
+                    step={1}
+                    value={previewFrameIndex === null ? "" : previewFrameIndex + 1}
+                    onChange={(event) => updatePreviewFrameNumber(Number(event.target.value))}
+                    disabled={!hasFrameNumberControl}
+                  />
+                </label>
+              </div>
+              <span className="preview-status">
+                {isUpdatingPreviewFrame ? (
+                  <>
+                    <Loader2 className="spin" size={14} aria-hidden="true" />
+                    抽帧中...
+                  </>
+                ) : !hasPreviewTimeline ? (
+                  "缺少时长"
+                ) : (
+                  "已同步"
+                )}
+              </span>
+            </div>
+          ) : null}
         </main>
       </div>
     </div>
