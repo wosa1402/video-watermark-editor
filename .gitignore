@@ -1,6 +1,7 @@
 .DS_Store
 *.pyc
 __pycache__/
+.cc-connect/
 .venv/
 .env
 backend/.python-packages/

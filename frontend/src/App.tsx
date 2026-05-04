@@ -265,6 +265,10 @@ const WHEEL_ZOOM_PERCENT_PER_PIXEL = 0.2;
 const MAX_WHEEL_ZOOM_DELTA_PERCENT = 30;
 const PREVIEW_FRAME_DEBOUNCE_MS = 350;
 const DEFAULT_PREVIEW_FRAME_STEP_SECONDS = 0.1;
+const TRANSFORMER_ANCHOR_SIZE = 16;
+const TRANSFORMER_STROKE_WIDTH = 1.5;
+const WATERMARK_NUDGE_STEP = 1;
+const WATERMARK_NUDGE_FAST_STEP = 10;
 const VIDEO_FILE_EXTENSIONS = [".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"];
 
 const SHAPE_CORNER_RADIUS_FIELDS: Array<{ key: ShapeCornerRadiusKey; label: string }> = [
@@ -702,6 +706,71 @@ function App() {
   const updateShapeWatermark = useCallback((updates: Partial<ShapeWatermarkState>) => {
     setShapeWatermark((current) => normalizeShapeWatermark({ ...current, ...updates }, current));
   }, []);
+
+  const nudgeSelectedWatermark = useCallback(
+    (deltaX: number, deltaY: number) => {
+      if (selectedWatermark === "text" && hasTextWatermark) {
+        setTextWatermark((current) =>
+          normalizeTextWatermark(
+            {
+              ...current,
+              x: current.x + deltaX,
+              y: current.y + deltaY,
+            },
+            current,
+          ),
+        );
+        return;
+      }
+
+      if (selectedWatermark === "image" && canShowImageWatermark) {
+        setImageWatermark((current) =>
+          normalizeImageWatermark(
+            {
+              ...current,
+              x: current.x + deltaX,
+              y: current.y + deltaY,
+            },
+            current,
+          ),
+        );
+        return;
+      }
+
+      if (selectedWatermark === "shape" && hasShapeWatermark) {
+        setShapeWatermark((current) =>
+          normalizeShapeWatermark(
+            {
+              ...current,
+              x: current.x + deltaX,
+              y: current.y + deltaY,
+            },
+            current,
+          ),
+        );
+      }
+    },
+    [canShowImageWatermark, hasShapeWatermark, hasTextWatermark, selectedWatermark],
+  );
+
+  useEffect(() => {
+    function handleWatermarkKeyDown(event: KeyboardEvent) {
+      if (!selectedWatermark || isEditableKeyboardTarget(event.target)) {
+        return;
+      }
+
+      const nudgeDelta = getWatermarkKeyboardNudgeDelta(event);
+      if (!nudgeDelta) {
+        return;
+      }
+
+      event.preventDefault();
+      nudgeSelectedWatermark(nudgeDelta.x, nudgeDelta.y);
+    }
+
+    window.addEventListener("keydown", handleWatermarkKeyDown);
+    return () => window.removeEventListener("keydown", handleWatermarkKeyDown);
+  }, [nudgeSelectedWatermark, selectedWatermark]);
 
   const updateShapeCornerRadius = useCallback(
     (key: ShapeCornerRadiusKey, value: number) => {
@@ -1894,12 +1963,13 @@ function App() {
                       rotateEnabled={false}
                       keepRatio={false}
                       flipEnabled={false}
-                      anchorSize={10 / stageScale}
+                      anchorSize={TRANSFORMER_ANCHOR_SIZE}
+                      anchorCornerRadius={3}
                       borderStroke="#2563eb"
-                      borderStrokeWidth={1.5 / stageScale}
+                      borderStrokeWidth={TRANSFORMER_STROKE_WIDTH}
                       anchorStroke="#2563eb"
                       anchorFill="#ffffff"
-                      anchorStrokeWidth={1.5 / stageScale}
+                      anchorStrokeWidth={TRANSFORMER_STROKE_WIDTH}
                       boundBoxFunc={(oldBox, newBox) => {
                         const minWidth = selectedWatermark === "text" ? MIN_TEXT_WIDTH : MIN_WATERMARK_SIZE;
                         const minHeight = selectedWatermark === "text" ? MIN_FONT_SIZE : MIN_WATERMARK_SIZE;
@@ -1982,6 +2052,41 @@ function getPrimaryCssFontFamily(cssFamily: string) {
 
 function getFontCssFamily(fontFamily: FontFamily, fontOptions: readonly FontOption[]) {
   return fontOptions.find((font) => font.value === fontFamily)?.cssFamily ?? BUILT_IN_FONT_OPTIONS[0].cssFamily;
+}
+
+function getWatermarkKeyboardNudgeDelta(event: KeyboardEvent): { x: number; y: number } | null {
+  if (event.altKey || event.ctrlKey || event.metaKey) {
+    return null;
+  }
+
+  const step = event.shiftKey ? WATERMARK_NUDGE_FAST_STEP : WATERMARK_NUDGE_STEP;
+  switch (event.key) {
+    case "ArrowLeft":
+      return { x: -step, y: 0 };
+    case "ArrowRight":
+      return { x: step, y: 0 };
+    case "ArrowUp":
+      return { x: 0, y: -step };
+    case "ArrowDown":
+      return { x: 0, y: step };
+    default:
+      return null;
+  }
+}
+
+function isEditableKeyboardTarget(target: EventTarget | null) {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+
+  const tagName = target.tagName.toLowerCase();
+  return (
+    target.isContentEditable ||
+    tagName === "input" ||
+    tagName === "textarea" ||
+    tagName === "select" ||
+    tagName === "button"
+  );
 }
 
 function normalizeTextWatermark(
