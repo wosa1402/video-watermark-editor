@@ -1,11 +1,22 @@
-import { Download, Image as ImageIcon, Loader2, Play, RotateCcw, Upload, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  Image as ImageIcon,
+  Loader2,
+  Play,
+  RotateCcw,
+  Upload,
+  ZoomIn,
+  ZoomOut,
+} from "lucide-react";
 import type Konva from "konva";
 import {
   ChangeEvent,
   DragEvent as ReactDragEvent,
-  WheelEvent as ReactWheelEvent,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -60,6 +71,12 @@ type ShapeKind = "rectangle" | "ellipse";
 type JobStatus = "queued" | "processing" | "completed" | "failed";
 type WatermarkSelection = "text" | "image" | "shape" | null;
 type UploadDropTarget = "video" | "image";
+interface PreviewZoomAnchor {
+  pointerFrameX: number;
+  pointerFrameY: number;
+  stageRatioX: number;
+  stageRatioY: number;
+}
 type ShapeCornerRadiusKey =
   | "cornerRadiusTopLeft"
   | "cornerRadiusTopRight"
@@ -75,6 +92,8 @@ const PREVIEW_ZOOM_STEP = 10;
 const DEFAULT_PREVIEW_ZOOM_PERCENT = 100;
 const WHEEL_ZOOM_PERCENT_PER_PIXEL = 0.2;
 const MAX_WHEEL_ZOOM_DELTA_PERCENT = 30;
+const PREVIEW_FRAME_DEBOUNCE_MS = 350;
+const DEFAULT_PREVIEW_FRAME_STEP_SECONDS = 0.1;
 const VIDEO_FILE_EXTENSIONS = [".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm"];
 
 const SHAPE_CORNER_RADIUS_FIELDS: Array<{ key: ShapeCornerRadiusKey; label: string }> = [
@@ -88,6 +107,19 @@ interface UploadVideoResponse {
   video_id: string;
   filename: string;
   preview_url: string;
+  duration_seconds: number;
+  frame_rate?: number | null;
+  frame_count?: number | null;
+  preview_time_seconds: number;
+}
+
+interface PreviewFrameResponse {
+  video_id: string;
+  preview_url: string;
+  duration_seconds: number;
+  frame_rate?: number | null;
+  frame_count?: number | null;
+  preview_time_seconds: number;
 }
 
 interface UploadWatermarkImageResponse {
@@ -188,23 +220,42 @@ function App() {
   const [isUploadingVideo, setIsUploadingVideo] = useState(false);
   const [isUploadingImage, setIsUploadingImage] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isUpdatingPreviewFrame, setIsUpdatingPreviewFrame] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [canvasWidth, setCanvasWidth] = useState(720);
   const [previewZoomPercent, setPreviewZoomPercent] = useState(DEFAULT_PREVIEW_ZOOM_PERCENT);
+  const [previewTimeSeconds, setPreviewTimeSeconds] = useState(0);
   const [dragUploadTarget, setDragUploadTarget] = useState<UploadDropTarget | null>(null);
   const [selectedWatermark, setSelectedWatermark] = useState<WatermarkSelection>("text");
 
   const editorRef = useRef<HTMLDivElement | null>(null);
   const dragDepthRef = useRef(0);
+  const previewImageRef = useRef<HTMLImageElement | null>(null);
+  const previewZoomPercentRef = useRef(DEFAULT_PREVIEW_ZOOM_PERCENT);
+  const pendingPreviewZoomAnchorRef = useRef<PreviewZoomAnchor | null>(null);
+  const pendingPreviewWheelZoomDeltaRef = useRef(0);
+  const pendingPreviewWheelPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
+  const previewZoomAnimationFrameRef = useRef<number | null>(null);
   const textRef = useRef<Konva.Text | null>(null);
   const imageRef = useRef<Konva.Image | null>(null);
   const shapeRectRef = useRef<Konva.Rect | null>(null);
   const shapeEllipseRef = useRef<Konva.Ellipse | null>(null);
   const transformerRef = useRef<Konva.Transformer | null>(null);
+  const previewFrameRequestRef = useRef(0);
 
   const previewUrl = video ? toAbsoluteUrl(video.preview_url) : undefined;
   const [previewImage, previewSize] = useHtmlImage(previewUrl);
   const [watermarkImage, watermarkImageSize] = useHtmlImage(imageWatermark.imageUrl);
+  const previewDurationSeconds = video?.duration_seconds ?? 0;
+  const previewFrameStep = getPreviewFrameStep(video?.frame_rate);
+  const previewFrameCount = getPreviewFrameCount(video);
+  const previewFrameIndex = getPreviewFrameIndex(previewTimeSeconds, video?.frame_rate, previewFrameCount);
+  const previewMaxFrameIndex = getMaxPreviewFrameIndex(video);
+  const hasPreviewTimeline = Boolean(video && previewDurationSeconds > 0);
+  const hasFrameNumberControl = previewFrameIndex !== null && Boolean(video?.frame_rate);
+  const canNudgePreviewBackward = hasPreviewTimeline && previewTimeSeconds > 0;
+  const canNudgePreviewForward =
+    hasPreviewTimeline && previewTimeSeconds < Math.max(0, previewDurationSeconds - previewFrameStep / 2);
 
   const fitStageScale = useMemo(() => {
     if (!previewSize.width || !previewSize.height) {
@@ -212,7 +263,10 @@ function App() {
     }
     return Math.min(1, canvasWidth / previewSize.width);
   }, [canvasWidth, previewSize.height, previewSize.width]);
-  const stageScale = fitStageScale * (previewZoomPercent / DEFAULT_PREVIEW_ZOOM_PERCENT);
+  const stageScale = Math.max(
+    0.001,
+    getFiniteNumber(fitStageScale * (previewZoomPercent / DEFAULT_PREVIEW_ZOOM_PERCENT), 1),
+  );
 
   const stageWidth = Math.max(1, Math.round((previewSize.width || canvasWidth) * stageScale));
   const stageHeight = Math.max(1, Math.round((previewSize.height || 420) * stageScale));
@@ -238,6 +292,105 @@ function App() {
 
     return () => observer.disconnect();
   }, []);
+
+  useEffect(() => {
+    previewImageRef.current = previewImage;
+  }, [previewImage]);
+
+  useEffect(() => {
+    previewZoomPercentRef.current = previewZoomPercent;
+  }, [previewZoomPercent]);
+
+  useLayoutEffect(() => {
+    const anchor = pendingPreviewZoomAnchorRef.current;
+    const frame = editorRef.current;
+    const stageElement = frame?.querySelector<HTMLElement>(".konvajs-content");
+    if (!anchor || !frame || !stageElement) {
+      return;
+    }
+
+    const frameRect = frame.getBoundingClientRect();
+    const stageRect = stageElement.getBoundingClientRect();
+    const targetClientX = frameRect.left + anchor.pointerFrameX;
+    const targetClientY = frameRect.top + anchor.pointerFrameY;
+    const anchoredStageClientX = stageRect.left + stageRect.width * anchor.stageRatioX;
+    const anchoredStageClientY = stageRect.top + stageRect.height * anchor.stageRatioY;
+
+    frame.scrollLeft += anchoredStageClientX - targetClientX;
+    frame.scrollTop += anchoredStageClientY - targetClientY;
+    pendingPreviewZoomAnchorRef.current = null;
+  }, [previewZoomPercent, stageHeight, stageWidth]);
+
+  useEffect(() => {
+    if (!video) {
+      previewFrameRequestRef.current += 1;
+      setIsUpdatingPreviewFrame(false);
+      return;
+    }
+
+    const targetTimeSeconds = clampPreviewTimeSeconds(previewTimeSeconds, previewDurationSeconds);
+    if (!arePreviewTimesEqual(targetTimeSeconds, previewTimeSeconds, previewFrameStep)) {
+      setPreviewTimeSeconds(targetTimeSeconds);
+      return;
+    }
+
+    if (arePreviewTimesEqual(targetTimeSeconds, video.preview_time_seconds, previewFrameStep)) {
+      previewFrameRequestRef.current += 1;
+      setIsUpdatingPreviewFrame(false);
+      return;
+    }
+
+    setIsUpdatingPreviewFrame(true);
+    const requestId = previewFrameRequestRef.current + 1;
+    previewFrameRequestRef.current = requestId;
+    const timeoutId = window.setTimeout(async () => {
+      try {
+        const response = await requestJson<PreviewFrameResponse>(
+          `${API_BASE}/api/videos/${video.video_id}/preview-frame`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ time_seconds: targetTimeSeconds }),
+          },
+        );
+
+        if (previewFrameRequestRef.current !== requestId) {
+          return;
+        }
+
+        setVideo((current) =>
+          current?.video_id === response.video_id
+            ? {
+                ...current,
+                preview_url: response.preview_url,
+                duration_seconds: response.duration_seconds,
+                frame_rate: response.frame_rate,
+                frame_count: response.frame_count,
+                preview_time_seconds: response.preview_time_seconds,
+              }
+            : current,
+        );
+        setPreviewTimeSeconds(response.preview_time_seconds);
+        setError(null);
+      } catch (requestError) {
+        if (previewFrameRequestRef.current === requestId) {
+          setError(getErrorMessage(requestError));
+        }
+      } finally {
+        if (previewFrameRequestRef.current === requestId) {
+          setIsUpdatingPreviewFrame(false);
+        }
+      }
+    }, PREVIEW_FRAME_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timeoutId);
+  }, [
+    previewDurationSeconds,
+    previewFrameStep,
+    previewTimeSeconds,
+    video?.preview_time_seconds,
+    video?.video_id,
+  ]);
 
   useEffect(() => {
     if (!previewSize.width || !previewSize.height || !video) {
@@ -349,15 +502,15 @@ function App() {
   ]);
 
   const updateTextWatermark = useCallback((updates: Partial<TextWatermarkState>) => {
-    setTextWatermark((current) => ({ ...current, ...updates }));
+    setTextWatermark((current) => normalizeTextWatermark({ ...current, ...updates }, current));
   }, []);
 
   const updateImageWatermark = useCallback((updates: Partial<ImageWatermarkState>) => {
-    setImageWatermark((current) => ({ ...current, ...updates }));
+    setImageWatermark((current) => normalizeImageWatermark({ ...current, ...updates }, current));
   }, []);
 
   const updateShapeWatermark = useCallback((updates: Partial<ShapeWatermarkState>) => {
-    setShapeWatermark((current) => normalizeShapeWatermark({ ...current, ...updates }));
+    setShapeWatermark((current) => normalizeShapeWatermark({ ...current, ...updates }, current));
   }, []);
 
   const updateShapeCornerRadius = useCallback(
@@ -380,8 +533,52 @@ function App() {
   );
 
   const updatePreviewZoom = useCallback((value: number) => {
-    setPreviewZoomPercent(clampPreviewZoomPercent(value));
+    const nextZoomPercent = clampPreviewZoomPercent(value);
+    previewZoomPercentRef.current = nextZoomPercent;
+    setPreviewZoomPercent(nextZoomPercent);
   }, []);
+
+  const updatePreviewTimeSeconds = useCallback(
+    (value: number) => {
+      setPreviewTimeSeconds(clampPreviewTimeSeconds(value, previewDurationSeconds));
+    },
+    [previewDurationSeconds],
+  );
+
+  const updatePreviewFrameNumber = useCallback(
+    (frameNumber: number) => {
+      if (!video?.frame_rate) {
+        return;
+      }
+
+      const maxFrameIndex = getMaxPreviewFrameIndex(video);
+      const nextFrameIndex = clampFrameIndex(frameNumber - 1, maxFrameIndex);
+      updatePreviewTimeSeconds(nextFrameIndex / video.frame_rate);
+    },
+    [updatePreviewTimeSeconds, video],
+  );
+
+  const nudgePreviewFrame = useCallback(
+    (delta: number) => {
+      if (!hasPreviewTimeline) {
+        return;
+      }
+      if (previewFrameIndex !== null && video?.frame_rate) {
+        updatePreviewFrameNumber(previewFrameIndex + 1 + delta);
+        return;
+      }
+      updatePreviewTimeSeconds(previewTimeSeconds + delta * previewFrameStep);
+    },
+    [
+      hasPreviewTimeline,
+      previewFrameIndex,
+      previewFrameStep,
+      previewTimeSeconds,
+      updatePreviewFrameNumber,
+      updatePreviewTimeSeconds,
+      video?.frame_rate,
+    ],
+  );
 
   const handleStagePointerDown = useCallback((event: Konva.KonvaEventObject<MouseEvent | TouchEvent>) => {
     if (event.target === event.target.getStage()) {
@@ -389,40 +586,69 @@ function App() {
     }
   }, []);
 
+  const flushPendingPreviewWheelZoom = useCallback(() => {
+    previewZoomAnimationFrameRef.current = null;
+
+    const zoomDelta = pendingPreviewWheelZoomDeltaRef.current;
+    const pointer = pendingPreviewWheelPointerRef.current;
+    pendingPreviewWheelZoomDeltaRef.current = 0;
+    pendingPreviewWheelPointerRef.current = null;
+
+    const frame = editorRef.current;
+    const stageElement = frame?.querySelector<HTMLElement>(".konvajs-content");
+    if (!pointer || !frame || zoomDelta === 0) {
+      return;
+    }
+
+    const frameRect = frame.getBoundingClientRect();
+    const stageRect = stageElement?.getBoundingClientRect();
+    const pointerFrameX = pointer.clientX - frameRect.left;
+    const pointerFrameY = pointer.clientY - frameRect.top;
+    const pointerStageX = stageRect ? pointer.clientX - stageRect.left : pointerFrameX;
+    const pointerStageY = stageRect ? pointer.clientY - stageRect.top : pointerFrameY;
+    const currentZoomPercent = previewZoomPercentRef.current;
+    const nextZoomPercent = clampPreviewZoomPercent(currentZoomPercent + zoomDelta);
+    if (Math.abs(nextZoomPercent - currentZoomPercent) < 0.01) {
+      return;
+    }
+
+    pendingPreviewZoomAnchorRef.current = {
+      pointerFrameX,
+      pointerFrameY,
+      stageRatioX: clampUnitValue(stageRect?.width ? pointerStageX / stageRect.width : 0.5),
+      stageRatioY: clampUnitValue(stageRect?.height ? pointerStageY / stageRect.height : 0.5),
+    };
+    previewZoomPercentRef.current = nextZoomPercent;
+    setPreviewZoomPercent(nextZoomPercent);
+  }, []);
+
   const handlePreviewWheel = useCallback(
-    (event: ReactWheelEvent<HTMLDivElement>) => {
-      if (!previewImage) {
+    (event: WheelEvent) => {
+      if (!previewImageRef.current || !editorRef.current) {
         return;
       }
 
+      const frame = editorRef.current;
       if (event.ctrlKey || event.metaKey) {
+        event.preventDefault();
+        event.stopPropagation();
+
         const zoomDelta = getWheelZoomPercent(event.deltaY, event.deltaMode);
-        const nextZoomPercent = clampPreviewZoomPercent(previewZoomPercent + zoomDelta);
-        if (zoomDelta === 0 || Math.abs(nextZoomPercent - previewZoomPercent) < 0.01) {
+        if (zoomDelta === 0) {
           return;
         }
 
-        event.preventDefault();
+        pendingPreviewWheelPointerRef.current = {
+          clientX: event.clientX,
+          clientY: event.clientY,
+        };
+        pendingPreviewWheelZoomDeltaRef.current = clampWheelZoomDeltaPercent(
+          pendingPreviewWheelZoomDeltaRef.current + zoomDelta,
+        );
 
-        const frame = event.currentTarget;
-        const stageElement = frame.querySelector<HTMLElement>(".konvajs-content");
-        const clientX = event.clientX;
-        const clientY = event.clientY;
-        const stageRect = stageElement?.getBoundingClientRect();
-        const pointerStageX = stageRect ? clientX - stageRect.left : 0;
-        const pointerStageY = stageRect ? clientY - stageRect.top : 0;
-        const zoomRatio = nextZoomPercent / previewZoomPercent;
-
-        setPreviewZoomPercent(nextZoomPercent);
-        window.requestAnimationFrame(() => {
-          const nextStageRect = stageElement?.getBoundingClientRect();
-          if (!nextStageRect) {
-            return;
-          }
-
-          frame.scrollLeft += nextStageRect.left + pointerStageX * zoomRatio - clientX;
-          frame.scrollTop += nextStageRect.top + pointerStageY * zoomRatio - clientY;
-        });
+        if (previewZoomAnimationFrameRef.current === null) {
+          previewZoomAnimationFrameRef.current = window.requestAnimationFrame(flushPendingPreviewWheelZoom);
+        }
         return;
       }
 
@@ -436,14 +662,32 @@ function App() {
       }
 
       event.preventDefault();
-      event.currentTarget.scrollBy({
+      frame.scrollBy({
         left: shouldPanHorizontally ? wheelDelta : 0,
         top: shouldPanHorizontally ? 0 : wheelDelta,
         behavior: "auto",
       });
     },
-    [previewImage, previewZoomPercent],
+    [flushPendingPreviewWheelZoom],
   );
+
+  useEffect(() => {
+    const frame = editorRef.current;
+    if (!frame) {
+      return;
+    }
+
+    frame.addEventListener("wheel", handlePreviewWheel, { passive: false });
+    return () => frame.removeEventListener("wheel", handlePreviewWheel);
+  }, [handlePreviewWheel]);
+
+  useEffect(() => {
+    return () => {
+      if (previewZoomAnimationFrameRef.current !== null) {
+        window.cancelAnimationFrame(previewZoomAnimationFrameRef.current);
+      }
+    };
+  }, []);
 
   const handleUploadDragEnter = useCallback((event: ReactDragEvent<HTMLDivElement>) => {
     if (!hasDraggedFiles(event.dataTransfer)) {
@@ -507,44 +751,46 @@ function App() {
     (event: Konva.KonvaEventObject<DragEvent>) => {
       setSelectedWatermark("text");
       updateTextWatermark({
-        x: Math.max(0, Math.round(event.target.x())),
-        y: Math.max(0, Math.round(event.target.y())),
+        x: roundFiniteNumber(event.target.x(), textWatermark.x),
+        y: roundFiniteNumber(event.target.y(), textWatermark.y),
       });
     },
-    [updateTextWatermark],
+    [textWatermark.x, textWatermark.y, updateTextWatermark],
   );
 
   const handleImageDragEnd = useCallback(
     (event: Konva.KonvaEventObject<DragEvent>) => {
       setSelectedWatermark("image");
       updateImageWatermark({
-        x: Math.max(0, Math.round(event.target.x())),
-        y: Math.max(0, Math.round(event.target.y())),
+        x: roundFiniteNumber(event.target.x(), imageWatermark.x),
+        y: roundFiniteNumber(event.target.y(), imageWatermark.y),
       });
     },
-    [updateImageWatermark],
+    [imageWatermark.x, imageWatermark.y, updateImageWatermark],
   );
 
   const handleRectDragEnd = useCallback(
     (event: Konva.KonvaEventObject<DragEvent>) => {
       setSelectedWatermark("shape");
       updateShapeWatermark({
-        x: Math.max(0, Math.round(event.target.x())),
-        y: Math.max(0, Math.round(event.target.y())),
+        x: roundFiniteNumber(event.target.x(), shapeWatermark.x),
+        y: roundFiniteNumber(event.target.y(), shapeWatermark.y),
       });
     },
-    [updateShapeWatermark],
+    [shapeWatermark.x, shapeWatermark.y, updateShapeWatermark],
   );
 
   const handleEllipseDragEnd = useCallback(
     (event: Konva.KonvaEventObject<DragEvent>) => {
       setSelectedWatermark("shape");
+      const nextCenterX = getFiniteNumber(event.target.x(), shapeWatermark.x + shapeWatermark.width / 2);
+      const nextCenterY = getFiniteNumber(event.target.y(), shapeWatermark.y + shapeWatermark.height / 2);
       updateShapeWatermark({
-        x: Math.max(0, Math.round(event.target.x() - shapeWatermark.width / 2)),
-        y: Math.max(0, Math.round(event.target.y() - shapeWatermark.height / 2)),
+        x: Math.round(nextCenterX - shapeWatermark.width / 2),
+        y: Math.round(nextCenterY - shapeWatermark.height / 2),
       });
     },
-    [shapeWatermark.height, shapeWatermark.width, updateShapeWatermark],
+    [shapeWatermark.height, shapeWatermark.width, shapeWatermark.x, shapeWatermark.y, updateShapeWatermark],
   );
 
   const handleTextTransformEnd = useCallback(() => {
@@ -553,18 +799,21 @@ function App() {
       return;
     }
 
-    const nextWidth = Math.max(MIN_TEXT_WIDTH, node.width() * node.scaleX());
-    const nextFontSize = Math.max(MIN_FONT_SIZE, textWatermark.fontSize * node.scaleY());
+    const nextWidth = Math.max(
+      MIN_TEXT_WIDTH,
+      getFiniteNumber(node.width(), textWatermark.width) * getFiniteNumber(node.scaleX(), 1),
+    );
+    const nextFontSize = Math.max(MIN_FONT_SIZE, textWatermark.fontSize * getFiniteNumber(node.scaleY(), 1));
     node.scaleX(1);
     node.scaleY(1);
 
     updateTextWatermark({
-      x: Math.max(0, Math.round(node.x())),
-      y: Math.max(0, Math.round(node.y())),
+      x: roundFiniteNumber(node.x(), textWatermark.x),
+      y: roundFiniteNumber(node.y(), textWatermark.y),
       width: Math.round(nextWidth),
       fontSize: Math.round(nextFontSize),
     });
-  }, [textWatermark.fontSize, updateTextWatermark]);
+  }, [textWatermark.fontSize, textWatermark.width, textWatermark.x, textWatermark.y, updateTextWatermark]);
 
   const handleImageTransformEnd = useCallback(() => {
     const node = imageRef.current;
@@ -572,18 +821,24 @@ function App() {
       return;
     }
 
-    const nextWidth = Math.max(MIN_WATERMARK_SIZE, node.width() * node.scaleX());
-    const nextHeight = Math.max(MIN_WATERMARK_SIZE, node.height() * node.scaleY());
+    const nextWidth = Math.max(
+      MIN_WATERMARK_SIZE,
+      getFiniteNumber(node.width(), imageWatermark.width || MIN_WATERMARK_SIZE) * getFiniteNumber(node.scaleX(), 1),
+    );
+    const nextHeight = Math.max(
+      MIN_WATERMARK_SIZE,
+      getFiniteNumber(node.height(), imageWatermark.height || MIN_WATERMARK_SIZE) * getFiniteNumber(node.scaleY(), 1),
+    );
     node.scaleX(1);
     node.scaleY(1);
 
     updateImageWatermark({
-      x: Math.max(0, Math.round(node.x())),
-      y: Math.max(0, Math.round(node.y())),
+      x: roundFiniteNumber(node.x(), imageWatermark.x),
+      y: roundFiniteNumber(node.y(), imageWatermark.y),
       width: Math.round(nextWidth),
       height: Math.round(nextHeight),
     });
-  }, [updateImageWatermark]);
+  }, [imageWatermark.height, imageWatermark.width, imageWatermark.x, imageWatermark.y, updateImageWatermark]);
 
   const handleRectTransformEnd = useCallback(() => {
     const node = shapeRectRef.current;
@@ -591,18 +846,24 @@ function App() {
       return;
     }
 
-    const nextWidth = Math.max(MIN_WATERMARK_SIZE, node.width() * node.scaleX());
-    const nextHeight = Math.max(MIN_WATERMARK_SIZE, node.height() * node.scaleY());
+    const nextWidth = Math.max(
+      MIN_WATERMARK_SIZE,
+      getFiniteNumber(node.width(), shapeWatermark.width) * getFiniteNumber(node.scaleX(), 1),
+    );
+    const nextHeight = Math.max(
+      MIN_WATERMARK_SIZE,
+      getFiniteNumber(node.height(), shapeWatermark.height) * getFiniteNumber(node.scaleY(), 1),
+    );
     node.scaleX(1);
     node.scaleY(1);
 
     updateShapeWatermark({
-      x: Math.max(0, Math.round(node.x())),
-      y: Math.max(0, Math.round(node.y())),
+      x: roundFiniteNumber(node.x(), shapeWatermark.x),
+      y: roundFiniteNumber(node.y(), shapeWatermark.y),
       width: Math.round(nextWidth),
       height: Math.round(nextHeight),
     });
-  }, [updateShapeWatermark]);
+  }, [shapeWatermark.height, shapeWatermark.width, shapeWatermark.x, shapeWatermark.y, updateShapeWatermark]);
 
   const handleEllipseTransformEnd = useCallback(() => {
     const node = shapeEllipseRef.current;
@@ -610,18 +871,20 @@ function App() {
       return;
     }
 
-    const nextWidth = Math.max(MIN_WATERMARK_SIZE, shapeWatermark.width * node.scaleX());
-    const nextHeight = Math.max(MIN_WATERMARK_SIZE, shapeWatermark.height * node.scaleY());
+    const nextWidth = Math.max(MIN_WATERMARK_SIZE, shapeWatermark.width * getFiniteNumber(node.scaleX(), 1));
+    const nextHeight = Math.max(MIN_WATERMARK_SIZE, shapeWatermark.height * getFiniteNumber(node.scaleY(), 1));
+    const nextCenterX = getFiniteNumber(node.x(), shapeWatermark.x + shapeWatermark.width / 2);
+    const nextCenterY = getFiniteNumber(node.y(), shapeWatermark.y + shapeWatermark.height / 2);
     node.scaleX(1);
     node.scaleY(1);
 
     updateShapeWatermark({
-      x: Math.max(0, Math.round(node.x() - nextWidth / 2)),
-      y: Math.max(0, Math.round(node.y() - nextHeight / 2)),
+      x: Math.round(nextCenterX - nextWidth / 2),
+      y: Math.round(nextCenterY - nextHeight / 2),
       width: Math.round(nextWidth),
       height: Math.round(nextHeight),
     });
-  }, [shapeWatermark.height, shapeWatermark.width, updateShapeWatermark]);
+  }, [shapeWatermark.height, shapeWatermark.width, shapeWatermark.x, shapeWatermark.y, updateShapeWatermark]);
 
   async function uploadVideoFile(file: File) {
     if (isUploadingVideo) {
@@ -639,7 +902,11 @@ function App() {
         method: "POST",
         body: formData,
       });
-      setVideo(uploaded);
+      const normalizedVideo = normalizeUploadVideoResponse(uploaded);
+      previewFrameRequestRef.current += 1;
+      setIsUpdatingPreviewFrame(false);
+      setPreviewTimeSeconds(normalizedVideo.preview_time_seconds);
+      setVideo(normalizedVideo);
       setSelectedWatermark("text");
     } catch (requestError) {
       setError(getErrorMessage(requestError));
@@ -784,7 +1051,7 @@ function App() {
       <header className="topbar">
         <div>
           <h1>视频水印编辑器</h1>
-          <p>上传视频，基于首帧预览调整文字、图片和形状水印，再由 FFmpeg 生成可下载成片。</p>
+          <p>上传视频，选择预览帧后调整文字、图片和形状水印，再由 FFmpeg 生成可下载成片。</p>
         </div>
         <label className={`primary-upload${dragUploadTarget === "video" ? " drop-active" : ""}`}>
           <Upload size={18} aria-hidden="true" />
@@ -1137,7 +1404,7 @@ function App() {
         <main className="preview-pane">
           <div className="preview-toolbar">
             <div>
-              <span className="eyebrow">首帧预览</span>
+              <span className="eyebrow">预览帧</span>
               <strong>{video?.filename ?? "尚未上传视频"}</strong>
             </div>
             <div className="preview-toolbar-actions">
@@ -1190,7 +1457,93 @@ function App() {
             </div>
           </div>
 
-          <div className="canvas-frame" ref={editorRef} onWheel={handlePreviewWheel}>
+          {video ? (
+            <div className="frame-toolbar">
+              <div className="frame-timeline">
+                <div className="frame-timeline-header">
+                  <span>
+                    {formatDuration(previewTimeSeconds)} / {formatDuration(previewDurationSeconds)}
+                  </span>
+                  {previewFrameIndex !== null ? (
+                    <strong>
+                      {previewFrameIndex + 1}
+                      {previewFrameCount ? ` / ${previewFrameCount}` : ""}
+                    </strong>
+                  ) : null}
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(0, previewDurationSeconds)}
+                  step={previewFrameStep}
+                  value={clampPreviewTimeSeconds(previewTimeSeconds, previewDurationSeconds)}
+                  onChange={(event) => updatePreviewTimeSeconds(Number(event.target.value))}
+                  disabled={!hasPreviewTimeline}
+                  aria-label="预览帧时间"
+                />
+              </div>
+              <div className="frame-stepper">
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => nudgePreviewFrame(-1)}
+                  disabled={!canNudgePreviewBackward}
+                  title="上一帧"
+                >
+                  <ChevronLeft size={16} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => nudgePreviewFrame(1)}
+                  disabled={!canNudgePreviewForward}
+                  title="下一帧"
+                >
+                  <ChevronRight size={16} aria-hidden="true" />
+                </button>
+              </div>
+              <div className="frame-inputs">
+                <label>
+                  <span>时间</span>
+                  <input
+                    type="number"
+                    min={0}
+                    max={Math.max(0, previewDurationSeconds)}
+                    step={previewFrameStep}
+                    value={formatSecondsInput(previewTimeSeconds)}
+                    onChange={(event) => updatePreviewTimeSeconds(Number(event.target.value))}
+                    disabled={!hasPreviewTimeline}
+                  />
+                </label>
+                <label>
+                  <span>帧号</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={previewFrameCount ?? undefined}
+                    step={1}
+                    value={previewFrameIndex === null ? "" : previewFrameIndex + 1}
+                    onChange={(event) => updatePreviewFrameNumber(Number(event.target.value))}
+                    disabled={!hasFrameNumberControl}
+                  />
+                </label>
+              </div>
+              <span className="preview-status">
+                {isUpdatingPreviewFrame ? (
+                  <>
+                    <Loader2 className="spin" size={14} aria-hidden="true" />
+                    抽帧中...
+                  </>
+                ) : !hasPreviewTimeline ? (
+                  "缺少时长"
+                ) : (
+                  "已同步"
+                )}
+              </span>
+            </div>
+          ) : null}
+
+          <div className="canvas-frame" ref={editorRef}>
             {previewImage ? (
               <div className="stage-scroll-area">
                 <Stage
@@ -1297,6 +1650,9 @@ function App() {
                       boundBoxFunc={(oldBox, newBox) => {
                         const minWidth = selectedWatermark === "text" ? MIN_TEXT_WIDTH : MIN_WATERMARK_SIZE;
                         const minHeight = selectedWatermark === "text" ? MIN_FONT_SIZE : MIN_WATERMARK_SIZE;
+                        if (![newBox.x, newBox.y, newBox.width, newBox.height].every(Number.isFinite)) {
+                          return oldBox;
+                        }
                         if (Math.abs(newBox.width) < minWidth || Math.abs(newBox.height) < minHeight) {
                           return oldBox;
                         }
@@ -1309,7 +1665,7 @@ function App() {
             ) : (
               <div className={`empty-preview${dragUploadTarget === "video" ? " drop-active" : ""}`}>
                 <Upload size={34} aria-hidden="true" />
-                <span>上传视频后显示第一帧预览</span>
+                <span>上传视频后显示预览帧</span>
               </div>
             )}
           </div>
@@ -1323,14 +1679,56 @@ function getFontCssFamily(fontFamily: FontFamily) {
   return FONT_OPTIONS.find((font) => font.value === fontFamily)?.cssFamily ?? FONT_OPTIONS[0].cssFamily;
 }
 
-function normalizeShapeWatermark(watermark: ShapeWatermarkState): ShapeWatermarkState {
-  const maxRadius = getMaxShapeCornerRadius(watermark.width, watermark.height);
+function normalizeTextWatermark(
+  watermark: TextWatermarkState,
+  fallback: TextWatermarkState = initialTextWatermark,
+): TextWatermarkState {
   return {
     ...watermark,
-    cornerRadiusTopLeft: clampCornerRadius(watermark.cornerRadiusTopLeft, maxRadius),
-    cornerRadiusTopRight: clampCornerRadius(watermark.cornerRadiusTopRight, maxRadius),
-    cornerRadiusBottomRight: clampCornerRadius(watermark.cornerRadiusBottomRight, maxRadius),
-    cornerRadiusBottomLeft: clampCornerRadius(watermark.cornerRadiusBottomLeft, maxRadius),
+    x: clampFiniteNumber(watermark.x, fallback.x, 0),
+    y: clampFiniteNumber(watermark.y, fallback.y, 0),
+    width: clampFiniteNumber(watermark.width, fallback.width, MIN_TEXT_WIDTH),
+    opacity: clampFiniteNumber(watermark.opacity, fallback.opacity, 0, 1),
+    fontSize: clampFiniteNumber(watermark.fontSize, fallback.fontSize, MIN_FONT_SIZE),
+  };
+}
+
+function normalizeImageWatermark(
+  watermark: ImageWatermarkState,
+  fallback: ImageWatermarkState = initialImageWatermark,
+): ImageWatermarkState {
+  return {
+    ...watermark,
+    x: clampFiniteNumber(watermark.x, fallback.x, 0),
+    y: clampFiniteNumber(watermark.y, fallback.y, 0),
+    width: clampFiniteNumber(watermark.width, fallback.width, 0),
+    height: clampFiniteNumber(watermark.height, fallback.height, 0),
+    opacity: clampFiniteNumber(watermark.opacity, fallback.opacity, 0, 1),
+  };
+}
+
+function normalizeShapeWatermark(
+  watermark: ShapeWatermarkState,
+  fallback: ShapeWatermarkState = initialShapeWatermark,
+): ShapeWatermarkState {
+  const width = clampFiniteNumber(watermark.width, fallback.width, 1);
+  const height = clampFiniteNumber(watermark.height, fallback.height, 1);
+  const maxRadius = getMaxShapeCornerRadius(width, height);
+  return {
+    ...watermark,
+    x: clampFiniteNumber(watermark.x, fallback.x, 0),
+    y: clampFiniteNumber(watermark.y, fallback.y, 0),
+    width,
+    height,
+    opacity: clampFiniteNumber(watermark.opacity, fallback.opacity, 0, 1),
+    cornerRadiusTopLeft: clampCornerRadius(watermark.cornerRadiusTopLeft, maxRadius, fallback.cornerRadiusTopLeft),
+    cornerRadiusTopRight: clampCornerRadius(watermark.cornerRadiusTopRight, maxRadius, fallback.cornerRadiusTopRight),
+    cornerRadiusBottomRight: clampCornerRadius(
+      watermark.cornerRadiusBottomRight,
+      maxRadius,
+      fallback.cornerRadiusBottomRight,
+    ),
+    cornerRadiusBottomLeft: clampCornerRadius(watermark.cornerRadiusBottomLeft, maxRadius, fallback.cornerRadiusBottomLeft),
   };
 }
 
@@ -1340,14 +1738,114 @@ function getMaxShapeCornerRadius(width: number, height: number) {
   return Math.floor(Math.min(safeWidth, safeHeight) / 2);
 }
 
-function clampCornerRadius(value: number, maxRadius: number) {
-  const safeValue = Number.isFinite(value) ? value : 0;
+function getFiniteNumber(value: number, fallback: number) {
+  return Number.isFinite(value) ? value : fallback;
+}
+
+function roundFiniteNumber(value: number, fallback: number) {
+  return Math.round(getFiniteNumber(value, fallback));
+}
+
+function clampFiniteNumber(value: number, fallback: number, min: number, max = Number.POSITIVE_INFINITY) {
+  const safeValue = getFiniteNumber(value, fallback);
+  return Math.min(max, Math.max(min, safeValue));
+}
+
+function clampUnitValue(value: number) {
+  return clampFiniteNumber(value, 0.5, 0, 1);
+}
+
+function clampCornerRadius(value: number, maxRadius: number, fallback = 0) {
+  const safeValue = Number.isFinite(value) ? value : fallback;
   return Math.min(maxRadius, Math.max(0, safeValue));
 }
 
 function clampPreviewZoomPercent(value: number) {
   const safeValue = Number.isFinite(value) ? value : DEFAULT_PREVIEW_ZOOM_PERCENT;
   return Math.min(MAX_PREVIEW_ZOOM_PERCENT, Math.max(MIN_PREVIEW_ZOOM_PERCENT, safeValue));
+}
+
+function clampPreviewTimeSeconds(value: number, durationSeconds: number) {
+  const safeValue = Number.isFinite(value) ? value : 0;
+  const safeDuration = Number.isFinite(durationSeconds) ? Math.max(0, durationSeconds) : 0;
+  return Math.min(safeDuration, Math.max(0, safeValue));
+}
+
+function getPreviewFrameStep(frameRate?: number | null) {
+  if (typeof frameRate === "number" && Number.isFinite(frameRate) && frameRate > 0) {
+    return Math.max(0.001, Number((1 / frameRate).toFixed(6)));
+  }
+  return DEFAULT_PREVIEW_FRAME_STEP_SECONDS;
+}
+
+function arePreviewTimesEqual(left: number, right: number, frameStep: number) {
+  const tolerance = Math.max(0.001, Math.min(0.02, frameStep / 2));
+  return Math.abs(left - right) <= tolerance;
+}
+
+function getPreviewFrameCount(video: UploadVideoResponse | null) {
+  if (!video) {
+    return null;
+  }
+
+  if (typeof video.frame_count === "number" && Number.isFinite(video.frame_count) && video.frame_count > 0) {
+    return Math.max(1, Math.round(video.frame_count));
+  }
+
+  if (typeof video.frame_rate === "number" && Number.isFinite(video.frame_rate) && video.frame_rate > 0 && video.duration_seconds > 0) {
+    return Math.max(1, Math.round(video.duration_seconds * video.frame_rate));
+  }
+
+  return null;
+}
+
+function getPreviewFrameIndex(timeSeconds: number, frameRate?: number | null, frameCount?: number | null) {
+  if (typeof frameRate !== "number" || !Number.isFinite(frameRate) || frameRate <= 0) {
+    return null;
+  }
+
+  const rawFrameIndex = Math.max(0, Math.round(timeSeconds * frameRate));
+  if (typeof frameCount === "number" && Number.isFinite(frameCount) && frameCount > 0) {
+    return Math.min(frameCount - 1, rawFrameIndex);
+  }
+  return rawFrameIndex;
+}
+
+function getMaxPreviewFrameIndex(video: UploadVideoResponse | null) {
+  const frameCount = getPreviewFrameCount(video);
+  if (frameCount) {
+    return frameCount - 1;
+  }
+
+  if (video?.frame_rate && video.duration_seconds > 0) {
+    return Math.max(0, Math.floor(video.duration_seconds * video.frame_rate));
+  }
+  return 0;
+}
+
+function clampFrameIndex(value: number, maxFrameIndex: number) {
+  const safeValue = Number.isFinite(value) ? Math.round(value) : 0;
+  return Math.min(Math.max(0, maxFrameIndex), Math.max(0, safeValue));
+}
+
+function formatDuration(seconds: number) {
+  const totalMilliseconds = Math.max(0, Math.round((Number.isFinite(seconds) ? seconds : 0) * 1000));
+  const hours = Math.floor(totalMilliseconds / 3_600_000);
+  const minutes = Math.floor((totalMilliseconds % 3_600_000) / 60_000);
+  const secondsPart = Math.floor((totalMilliseconds % 60_000) / 1000);
+  const milliseconds = totalMilliseconds % 1000;
+
+  const secondsText = String(secondsPart).padStart(2, "0");
+  const millisecondsText = String(milliseconds).padStart(3, "0");
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${secondsText}.${millisecondsText}`;
+  }
+  return `${minutes}:${secondsText}.${millisecondsText}`;
+}
+
+function formatSecondsInput(seconds: number) {
+  const safeSeconds = Number.isFinite(seconds) ? Math.max(0, seconds) : 0;
+  return String(Number(safeSeconds.toFixed(3)));
 }
 
 function getWheelDeltaPixels(delta: number, deltaMode: number) {
@@ -1372,6 +1870,10 @@ function getWheelZoomPercent(delta: number, deltaMode: number) {
 
   const zoomDelta = -deltaPixels * WHEEL_ZOOM_PERCENT_PER_PIXEL;
   return Math.max(-MAX_WHEEL_ZOOM_DELTA_PERCENT, Math.min(MAX_WHEEL_ZOOM_DELTA_PERCENT, zoomDelta));
+}
+
+function clampWheelZoomDeltaPercent(value: number) {
+  return clampFiniteNumber(value, 0, -MAX_WHEEL_ZOOM_DELTA_PERCENT, MAX_WHEEL_ZOOM_DELTA_PERCENT);
 }
 
 function hasDraggedFiles(dataTransfer: DataTransfer) {
@@ -1492,6 +1994,18 @@ function toAbsoluteUrl(url: string) {
     return url;
   }
   return `${API_BASE}${url}`;
+}
+
+function normalizeUploadVideoResponse(response: UploadVideoResponse): UploadVideoResponse {
+  const durationSeconds = Number.isFinite(response.duration_seconds) ? response.duration_seconds : 0;
+  const previewTimeSeconds = Number.isFinite(response.preview_time_seconds) ? response.preview_time_seconds : 0;
+  return {
+    ...response,
+    duration_seconds: durationSeconds,
+    frame_rate: Number.isFinite(response.frame_rate) ? response.frame_rate : null,
+    frame_count: Number.isFinite(response.frame_count) ? response.frame_count : null,
+    preview_time_seconds: previewTimeSeconds,
+  };
 }
 
 function getErrorMessage(error: unknown) {

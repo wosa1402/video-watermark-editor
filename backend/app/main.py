@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+import math
 import os
 import re
 import shutil
@@ -63,6 +65,29 @@ class UploadVideoResponse(BaseModel):
     video_id: str
     filename: str
     preview_url: str
+    duration_seconds: float
+    frame_rate: float | None = None
+    frame_count: int | None = None
+    preview_time_seconds: float = 0
+
+
+class PreviewFrameRequest(BaseModel):
+    time_seconds: float = Field(ge=0)
+
+
+class PreviewFrameResponse(BaseModel):
+    video_id: str
+    preview_url: str
+    duration_seconds: float
+    frame_rate: float | None = None
+    frame_count: int | None = None
+    preview_time_seconds: float
+
+
+class VideoMetadata(BaseModel):
+    duration_seconds: float
+    frame_rate: float | None = None
+    frame_count: int | None = None
 
 
 class UploadWatermarkImageResponse(BaseModel):
@@ -184,6 +209,7 @@ async def upload_video(file: UploadFile = File(...)) -> UploadVideoResponse:
         shutil.copyfileobj(file.file, output)
 
     try:
+        metadata = probe_video_metadata(stored_path)
         extract_first_frame(stored_path, preview_path)
     except Exception:
         stored_path.unlink(missing_ok=True)
@@ -193,7 +219,30 @@ async def upload_video(file: UploadFile = File(...)) -> UploadVideoResponse:
     return UploadVideoResponse(
         video_id=video_id,
         filename=file.filename or stored_name,
-        preview_url=f"/media/previews/{preview_path.name}",
+        preview_url=build_preview_url(video_id, 0),
+        duration_seconds=metadata.duration_seconds,
+        frame_rate=metadata.frame_rate,
+        frame_count=metadata.frame_count,
+        preview_time_seconds=0,
+    )
+
+
+@app.post("/api/videos/{video_id}/preview-frame", response_model=PreviewFrameResponse)
+def update_video_preview_frame(video_id: str, payload: PreviewFrameRequest) -> PreviewFrameResponse:
+    input_path = find_uploaded_video(video_id)
+    metadata = probe_video_metadata(input_path)
+    preview_time_seconds = clamp_preview_time(payload.time_seconds, metadata.duration_seconds)
+    preview_path = PREVIEW_DIR / f"{video_id}.jpg"
+
+    extract_preview_frame(input_path, preview_path, preview_time_seconds)
+
+    return PreviewFrameResponse(
+        video_id=video_id,
+        preview_url=build_preview_url(video_id, preview_time_seconds),
+        duration_seconds=metadata.duration_seconds,
+        frame_rate=metadata.frame_rate,
+        frame_count=metadata.frame_count,
+        preview_time_seconds=preview_time_seconds,
     )
 
 
@@ -274,8 +323,16 @@ def validate_suffix(filename: str | None, allowed: set[str], message: str) -> st
 
 
 def ensure_ffmpeg() -> None:
-    if not shutil.which("ffmpeg"):
-        raise HTTPException(status_code=500, detail="FFmpeg is not installed or not available on PATH")
+    ensure_executable("ffmpeg")
+
+
+def ensure_ffprobe() -> None:
+    ensure_executable("ffprobe")
+
+
+def ensure_executable(executable: str) -> None:
+    if not shutil.which(executable):
+        raise HTTPException(status_code=500, detail=f"{executable} is not installed or not available on PATH")
 
 
 def run_ffmpeg(args: list[str]) -> None:
@@ -286,23 +343,150 @@ def run_ffmpeg(args: list[str]) -> None:
         raise RuntimeError(stderr[-4000:])
 
 
-def extract_first_frame(input_path: Path, output_path: Path) -> None:
+def run_ffprobe(args: list[str]) -> str:
+    ensure_ffprobe()
+    result = subprocess.run(args, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        stderr = (result.stderr or "ffprobe failed").strip()
+        raise RuntimeError(stderr[-4000:])
+    return result.stdout
+
+
+def probe_video_metadata(input_path: Path) -> VideoMetadata:
     try:
-        run_ffmpeg(
+        output = run_ffprobe(
             [
-                "ffmpeg",
-                "-y",
-                "-i",
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=duration,avg_frame_rate,r_frame_rate,nb_frames",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "json",
                 str(input_path),
-                "-frames:v",
-                "1",
-                "-q:v",
-                "2",
-                str(output_path),
             ]
         )
-    except RuntimeError as exc:
+        data = json.loads(output)
+    except (RuntimeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=422, detail=f"Unable to inspect video metadata: {exc}") from exc
+
+    streams = data.get("streams") if isinstance(data, dict) else None
+    if not isinstance(streams, list) or not streams:
+        raise HTTPException(status_code=422, detail="Unable to inspect video metadata: no video stream found")
+
+    stream = streams[0] if isinstance(streams[0], dict) else {}
+    format_info = data.get("format") if isinstance(data, dict) else None
+    if not isinstance(format_info, dict):
+        format_info = {}
+
+    duration_seconds = first_finite_number(stream.get("duration"), format_info.get("duration")) or 0.0
+    frame_rate = parse_frame_rate(stream.get("avg_frame_rate")) or parse_frame_rate(stream.get("r_frame_rate"))
+    frame_count = parse_frame_count(stream.get("nb_frames"), duration_seconds, frame_rate)
+
+    if duration_seconds <= 0 and frame_count and frame_rate:
+        duration_seconds = frame_count / frame_rate
+
+    return VideoMetadata(
+        duration_seconds=round(max(0.0, duration_seconds), 3),
+        frame_rate=round(frame_rate, 6) if frame_rate else None,
+        frame_count=frame_count,
+    )
+
+
+def first_finite_number(*values: Any) -> float | None:
+    for value in values:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(number) and number > 0:
+            return number
+    return None
+
+
+def parse_frame_rate(value: Any) -> float | None:
+    if not isinstance(value, str) or not value or value == "0/0":
+        return None
+
+    try:
+        if "/" in value:
+            numerator, denominator = value.split("/", 1)
+            denominator_value = float(denominator)
+            if denominator_value == 0:
+                return None
+            frame_rate = float(numerator) / denominator_value
+        else:
+            frame_rate = float(value)
+    except ValueError:
+        return None
+
+    return frame_rate if math.isfinite(frame_rate) and frame_rate > 0 else None
+
+
+def parse_frame_count(value: Any, duration_seconds: float, frame_rate: float | None) -> int | None:
+    try:
+        frame_count = int(value)
+    except (TypeError, ValueError):
+        frame_count = 0
+
+    if frame_count > 0:
+        return frame_count
+
+    if duration_seconds > 0 and frame_rate:
+        return max(1, round(duration_seconds * frame_rate))
+    return None
+
+
+def extract_first_frame(input_path: Path, output_path: Path) -> None:
+    extract_preview_frame(input_path, output_path, 0)
+
+
+def extract_preview_frame(input_path: Path, output_path: Path, time_seconds: float) -> None:
+    temporary_path = output_path.with_name(f"{output_path.stem}-{uuid.uuid4().hex}{output_path.suffix or '.jpg'}")
+    args = ["ffmpeg", "-y"]
+    if time_seconds > 0:
+        args.extend(["-ss", format_ffmpeg_seconds(time_seconds)])
+    args.extend(
+        [
+            "-i",
+            str(input_path),
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            str(temporary_path),
+        ]
+    )
+
+    try:
+        run_ffmpeg(args)
+        temporary_path.replace(output_path)
+    except (RuntimeError, OSError) as exc:
+        temporary_path.unlink(missing_ok=True)
         raise HTTPException(status_code=422, detail=f"Unable to extract video preview: {exc}") from exc
+
+
+def format_ffmpeg_seconds(seconds: float) -> str:
+    return f"{max(0.0, seconds):.6f}".rstrip("0").rstrip(".") or "0"
+
+
+def clamp_preview_time(time_seconds: float, duration_seconds: float) -> float:
+    safe_time = time_seconds if math.isfinite(time_seconds) else 0.0
+    safe_time = max(0.0, safe_time)
+    if not math.isfinite(duration_seconds) or duration_seconds <= 0:
+        return 0.0
+
+    max_preview_time = max(0.0, duration_seconds - 0.001)
+    return round(min(safe_time, max_preview_time), 3)
+
+
+def build_preview_url(video_id: str, time_seconds: float) -> str:
+    time_milliseconds = max(0, round(time_seconds * 1000))
+    return f"/media/previews/{video_id}.jpg?t={time_milliseconds}&v={uuid.uuid4().hex[:8]}"
 
 
 def find_uploaded_video(video_id: str) -> Path:
